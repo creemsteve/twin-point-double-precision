@@ -1,0 +1,404 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+from .attention import GroupedQueryAttention
+from .backend import Float64Array
+from .config import ModelConfig
+from .kv_cache import KVCache
+from .moe import FP64MoELayer, MoEForwardStats, SwiGLUFFN
+from .ops import (
+    FP64PrecisionTracker,
+    cross_entropy_loss,
+    linear_forward,
+    precompute_rope_tables,
+    rmsnorm_forward,
+)
+
+
+def _rmsnorm_backward(
+    d_out: Float64Array,
+    x: Float64Array,
+    weight: Float64Array,
+    inv_rms: Float64Array,
+) -> tuple[Float64Array, Float64Array]:
+    """Exact analytical FP64 backward for RMSNorm."""
+    dim = x.shape[-1]
+    x_2d = x.reshape(-1, dim)
+    d_out_2d = d_out.reshape(-1, dim)
+    inv_1d = inv_rms.reshape(-1, 1)
+
+    x_norm = x_2d * inv_1d
+    d_weight = np.sum(d_out_2d * x_norm, axis=0)
+
+    d_x_norm = d_out_2d * weight[None, :]
+    dot = np.sum(d_x_norm * x_norm, axis=-1, keepdims=True)
+    d_x_2d = inv_1d * (d_x_norm - x_norm * (dot / float(dim)))
+    return d_x_2d.reshape(x.shape), d_weight
+
+
+@dataclass
+class ModelOutput:
+    logits: Float64Array
+    aux_loss: float = 0.0
+    z_loss: float = 0.0
+    expert_counts: NDArray[np.int64] | None = None
+    mean_router_entropy: float = 0.0
+    dropped_tokens: int = 0
+
+
+class TransformerBlock:
+    """Single FP64 Transformer block with GQA and either MoE or Dense SwiGLU FFN."""
+
+    def __init__(self, config: ModelConfig, layer_idx: int, rng: np.random.Generator) -> None:
+        self.config = config
+        self.layer_idx = layer_idx
+        self.norm1_w = np.ones((config.hidden_dim,), dtype=np.float64)
+        self.attn = GroupedQueryAttention(config, rng)
+        self.norm2_w = np.ones((config.hidden_dim,), dtype=np.float64)
+
+        self.is_moe = config.moe is not None
+        if config.moe is not None:
+            self.ffn: FP64MoELayer | SwiGLUFFN = FP64MoELayer(
+                config.hidden_dim, config.moe, config.init_std, rng
+            )
+        else:
+            self.ffn = SwiGLUFFN(
+                config.hidden_dim, config.dense_intermediate_dim, config.init_std, rng
+            )
+
+    def parameters(self) -> dict[str, Float64Array]:
+        params: dict[str, Float64Array] = {
+            "norm1_w": self.norm1_w,
+            "norm2_w": self.norm2_w,
+        }
+        for k, v in self.attn.parameters().items():
+            params[f"attn.{k}"] = v
+        for k, v in self.ffn.parameters().items():
+            params[f"ffn.{k}"] = v
+        return params
+
+    def forward(
+        self,
+        x: Float64Array,
+        cos_tab: Float64Array,
+        sin_tab: Float64Array,
+        kv_cache: KVCache | None = None,
+        start_pos: int = 0,
+        training: bool = False,
+        rng: np.random.Generator | None = None,
+        return_state: bool = False,
+    ) -> tuple[Float64Array, MoEForwardStats | None, dict[str, Any] | None]:
+        h_norm1, inv_rms1 = rmsnorm_forward(x, self.norm1_w, self.config.rms_norm_eps)
+        attn_out, attn_state = self.attn.forward(
+            h_norm1,
+            cos_tab,
+            sin_tab,
+            kv_cache=kv_cache,
+            layer_idx=self.layer_idx,
+            start_pos=start_pos,
+            return_state=return_state,
+        )
+        h_mid = x + attn_out
+
+        h_norm2, inv_rms2 = rmsnorm_forward(h_mid, self.norm2_w, self.config.rms_norm_eps)
+        moe_stats: MoEForwardStats | None = None
+        if isinstance(self.ffn, FP64MoELayer):
+            ffn_out, moe_stats, ffn_state = self.ffn.forward(
+                h_norm2, training=training, rng=rng, return_state=return_state
+            )
+        else:
+            ffn_out, ffn_state = self.ffn.forward(h_norm2, return_state=return_state)
+
+        out = h_mid + ffn_out
+
+        if not return_state:
+            return out, moe_stats, None
+
+        state = {
+            "x": x,
+            "inv_rms1": inv_rms1,
+            "attn_state": attn_state,
+            "h_mid": h_mid,
+            "inv_rms2": inv_rms2,
+            "ffn_state": ffn_state,
+        }
+        return out, moe_stats, state
+
+    def backward(
+        self,
+        d_out: Float64Array,
+        state: dict[str, Any],
+        include_aux_loss: bool = True,
+    ) -> tuple[Float64Array, dict[str, Float64Array]]:
+        grads: dict[str, Float64Array] = {}
+
+        # Residual 2: out = h_mid + ffn_out
+        if isinstance(self.ffn, FP64MoELayer):
+            d_h_norm2, ffn_grads = self.ffn.backward(
+                d_out, state["ffn_state"], include_aux_loss=include_aux_loss
+            )
+        else:
+            d_h_norm2, ffn_grads = self.ffn.backward(d_out, state["ffn_state"])
+        for k, v in ffn_grads.items():
+            grads[f"ffn.{k}"] = v
+
+        d_h_mid_from_norm2, d_norm2_w = _rmsnorm_backward(
+            d_h_norm2, state["h_mid"], self.norm2_w, state["inv_rms2"]
+        )
+        grads["norm2_w"] = d_norm2_w
+        d_h_mid = d_out + d_h_mid_from_norm2
+
+        # Residual 1: h_mid = x + attn_out
+        d_h_norm1, attn_grads = self.attn.backward(d_h_mid, state["attn_state"])
+        for k, v in attn_grads.items():
+            grads[f"attn.{k}"] = v
+
+        d_x_from_norm1, d_norm1_w = _rmsnorm_backward(
+            d_h_norm1, state["x"], self.norm1_w, state["inv_rms1"]
+        )
+        grads["norm1_w"] = d_norm1_w
+        d_x = d_h_mid + d_x_from_norm1
+        return d_x, grads
+
+
+class FP64MoETransformer:
+    """FP64-focused Mixture-of-Experts Decoder-Only Language Model."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        self.config = config
+        self.rng = np.random.default_rng(config.seed)
+        assert config.head_dim is not None
+
+        self.embed_tokens = self.rng.normal(
+            0.0, config.init_std, (config.vocab_size, config.hidden_dim)
+        ).astype(np.float64)
+        self.blocks = [
+            TransformerBlock(config, idx, self.rng) for idx in range(config.num_layers)
+        ]
+        self.norm_f_w = np.ones((config.hidden_dim,), dtype=np.float64)
+        if config.tie_word_embeddings:
+            self.lm_head_w = self.embed_tokens
+        else:
+            self.lm_head_w = self.rng.normal(
+                0.0, config.init_std, (config.vocab_size, config.hidden_dim)
+            ).astype(np.float64)
+
+        self.cos_tab, self.sin_tab = precompute_rope_tables(
+            config.max_seq_len, config.head_dim, config.rope_theta
+        )
+        self.precision_tracker = FP64PrecisionTracker()
+
+    def named_parameters(self) -> dict[str, Float64Array]:
+        params: dict[str, Float64Array] = {
+            "embed_tokens": self.embed_tokens,
+            "norm_f_w": self.norm_f_w,
+        }
+        for idx, blk in enumerate(self.blocks):
+            for k, v in blk.parameters().items():
+                params[f"blocks.{idx}.{k}"] = v
+        if not self.config.tie_word_embeddings:
+            params["lm_head_w"] = self.lm_head_w
+        return params
+
+    def parameter_count(self) -> int:
+        return sum(int(p.size) for p in self.named_parameters().values())
+
+    def active_parameter_count(self) -> int:
+        """Return parameters activated per token (excluding inactive routed experts)."""
+        total = self.parameter_count()
+        if self.config.moe is None:
+            return total
+        inactive_experts = self.config.moe.num_experts - self.config.moe.num_experts_per_tok
+        if inactive_experts <= 0:
+            return total
+        # Each expert has 3 matrices of size hidden_dim * expert_hidden_dim
+        per_expert = 3 * self.config.hidden_dim * self.config.moe.expert_hidden_dim
+        return total - self.config.num_layers * inactive_experts * per_expert
+
+    def create_kv_cache(self, batch_size: int = 1) -> KVCache:
+        return KVCache(self.config, batch_size=batch_size)
+
+    def forward(
+        self,
+        input_ids: NDArray[np.int64] | list[list[int]] | list[int],
+        kv_cache: KVCache | None = None,
+        start_pos: int = 0,
+        training: bool = False,
+        last_only: bool = False,
+    ) -> ModelOutput:
+        ids = np.asarray(input_ids, dtype=np.int64)
+        if ids.ndim == 1:
+            ids = ids[None, :]
+        bsz, seq_len = ids.shape
+        if start_pos + seq_len > self.config.max_seq_len:
+            raise ValueError(
+                f"Sequence length {start_pos + seq_len} exceeds max_seq_len {self.config.max_seq_len}"
+            )
+
+        h = np.ascontiguousarray(self.embed_tokens[ids], dtype=np.float64)
+        total_aux = 0.0
+        total_z = 0.0
+        total_dropped = 0
+        entropies: list[float] = []
+        expert_counts_sum: NDArray[np.int64] | None = (
+            np.zeros((self.config.moe.num_experts,), dtype=np.int64)
+            if self.config.moe is not None
+            else None
+        )
+
+        for blk in self.blocks:
+            h, stats, _ = blk.forward(
+                h,
+                self.cos_tab,
+                self.sin_tab,
+                kv_cache=kv_cache,
+                start_pos=start_pos,
+                training=training,
+                rng=self.rng,
+                return_state=False,
+            )
+            if stats is not None:
+                total_aux += stats.aux_loss
+                total_z += stats.z_loss
+                total_dropped += stats.dropped_tokens
+                entropies.append(stats.mean_router_entropy)
+                if expert_counts_sum is not None:
+                    expert_counts_sum += stats.expert_counts
+
+        h_norm, _ = rmsnorm_forward(h, self.norm_f_w, self.config.rms_norm_eps)
+        self.precision_tracker.observe_activations(h_norm)
+
+        if last_only:
+            h_norm = np.ascontiguousarray(h_norm[:, -1:, :], dtype=np.float64)
+        logits = linear_forward(h_norm, self.lm_head_w)
+
+        n_moe_layers = max(1, len(entropies))
+        return ModelOutput(
+            logits=logits,
+            aux_loss=total_aux / float(n_moe_layers) if entropies else 0.0,
+            z_loss=total_z / float(n_moe_layers) if entropies else 0.0,
+            expert_counts=expert_counts_sum,
+            mean_router_entropy=float(np.mean(entropies)) if entropies else 0.0,
+            dropped_tokens=total_dropped,
+        )
+
+    def forward_with_loss(
+        self,
+        input_ids: NDArray[np.int64] | list[list[int]],
+        targets: NDArray[np.int64] | list[list[int]],
+        include_aux_loss: bool = True,
+    ) -> tuple[dict[str, float], dict[str, Float64Array]]:
+        """Full forward + exact analytical FP64 backward pass for training and gradient checks."""
+        ids = np.asarray(input_ids, dtype=np.int64)
+        if ids.ndim == 1:
+            ids = ids[None, :]
+        tgt = np.asarray(targets, dtype=np.int64)
+        if tgt.ndim == 1:
+            tgt = tgt[None, :]
+
+        h = np.ascontiguousarray(self.embed_tokens[ids], dtype=np.float64)
+        block_states: list[dict[str, Any]] = []
+        total_aux = 0.0
+        total_z = 0.0
+        moe_layers = 0
+
+        for blk in self.blocks:
+            h, stats, st = blk.forward(
+                h,
+                self.cos_tab,
+                self.sin_tab,
+                kv_cache=None,
+                start_pos=0,
+                training=True,
+                rng=None,
+                return_state=True,
+            )
+            assert st is not None
+            block_states.append(st)
+            if stats is not None:
+                total_aux += stats.aux_loss
+                total_z += stats.z_loss
+                moe_layers += 1
+
+        h_pre_norm = h
+        h_norm, inv_rms_f = rmsnorm_forward(h_pre_norm, self.norm_f_w, self.config.rms_norm_eps)
+        logits = linear_forward(h_norm, self.lm_head_w)
+
+        bsz, seq_len, vocab = logits.shape
+        ce_loss, d_logits_2d = cross_entropy_loss(
+            logits.reshape(bsz * seq_len, vocab), tgt.reshape(-1)
+        )
+        d_logits = d_logits_2d.reshape(bsz, seq_len, vocab)
+
+        # Normalize MoE aux/z loss terms consistently across layers
+        aux_term = 0.0
+        z_term = 0.0
+        if include_aux_loss and self.config.moe is not None and moe_layers > 0:
+            aux_term = self.config.moe.aux_loss_coef * total_aux
+            z_term = self.config.moe.router_z_loss_coef * total_z
+        total_loss = ce_loss + aux_term + z_term
+
+        grads: dict[str, Float64Array] = {}
+        d_logits_flat = d_logits.reshape(-1, vocab)
+        h_norm_flat = h_norm.reshape(-1, self.config.hidden_dim)
+        d_lm_head = d_logits_flat.T @ h_norm_flat
+        d_h_norm = (d_logits_flat @ self.lm_head_w).reshape(bsz, seq_len, self.config.hidden_dim)
+
+        d_h, d_norm_f_w = _rmsnorm_backward(d_h_norm, h_pre_norm, self.norm_f_w, inv_rms_f)
+        grads["norm_f_w"] = d_norm_f_w
+
+        for idx in reversed(range(len(self.blocks))):
+            d_h, blk_grads = self.blocks[idx].backward(
+                d_h, block_states[idx], include_aux_loss=include_aux_loss
+            )
+            for k, v in blk_grads.items():
+                grads[f"blocks.{idx}.{k}"] = v
+
+        d_embed = np.zeros_like(self.embed_tokens)
+        np.add.at(d_embed, ids.reshape(-1), d_h.reshape(-1, self.config.hidden_dim))
+        if self.config.tie_word_embeddings:
+            grads["embed_tokens"] = d_embed + d_lm_head
+        else:
+            grads["embed_tokens"] = d_embed
+            grads["lm_head_w"] = d_lm_head
+
+        metrics = {
+            "total_loss": float(total_loss),
+            "ce_loss": float(ce_loss),
+            "aux_loss": float(total_aux / max(1, moe_layers)) if moe_layers else 0.0,
+            "z_loss": float(total_z / max(1, moe_layers)) if moe_layers else 0.0,
+        }
+        return metrics, grads
+
+    def save_checkpoint(self, directory: str | Path) -> Path:
+        out_dir = Path(directory)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "config.json").write_text(json.dumps(self.config.to_dict(), indent=2))
+        params = self.named_parameters()
+        np.savez(out_dir / "weights_fp64.npz", **params)
+        return out_dir
+
+    @classmethod
+    def load_checkpoint(cls, directory: str | Path) -> FP64MoETransformer:
+        in_dir = Path(directory)
+        cfg = ModelConfig.from_dict(json.loads((in_dir / "config.json").read_text()))
+        model = cls(cfg)
+        with np.load(in_dir / "weights_fp64.npz") as data:
+            params = model.named_parameters()
+            for name, arr in params.items():
+                if name not in data:
+                    raise KeyError(f"Missing weight '{name}' in checkpoint {in_dir}")
+                loaded = np.asarray(data[name], dtype=np.float64)
+                if loaded.shape != arr.shape:
+                    raise ValueError(
+                        f"Shape mismatch for '{name}': expected {arr.shape}, got {loaded.shape}"
+                    )
+                arr[...] = loaded
+        return model
