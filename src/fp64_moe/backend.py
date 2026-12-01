@@ -18,7 +18,10 @@ _LIB_PATH = Path(__file__).resolve().parent / "_libfp64_kernels.so"
 class BackendStatus:
     native_loaded: bool
     avx2_fma_enabled: bool
-    library_path: str | None
+    neon_enabled: bool = False
+    accelerate_enabled: bool = False
+    simd_backend: str = "scalar"
+    library_path: str | None = None
     dtype: str = "float64"
 
 
@@ -28,6 +31,9 @@ class _FP64NativeBackend:
     def __init__(self) -> None:
         self._lib: ctypes.CDLL | None = None
         self._avx2_fma: bool = False
+        self._neon: bool = False
+        self._accelerate: bool = False
+        self._simd_backend: str = "scalar"
         self._force_fallback: bool = os.environ.get("FP64_MOE_DISABLE_NATIVE", "0") == "1"
         self._load()
 
@@ -35,6 +41,9 @@ class _FP64NativeBackend:
         if self._force_fallback or not _LIB_PATH.exists():
             self._lib = None
             self._avx2_fma = False
+            self._neon = False
+            self._accelerate = False
+            self._simd_backend = "numpy-fallback" if self._force_fallback else "scalar"
             return
 
         lib = ctypes.CDLL(str(_LIB_PATH))
@@ -45,6 +54,13 @@ class _FP64NativeBackend:
 
         lib.fp64_has_avx2_fma.argtypes = []
         lib.fp64_has_avx2_fma.restype = c_int
+
+        if hasattr(lib, "fp64_has_neon"):
+            lib.fp64_has_neon.argtypes = []
+            lib.fp64_has_neon.restype = c_int
+        if hasattr(lib, "fp64_has_accelerate"):
+            lib.fp64_has_accelerate.argtypes = []
+            lib.fp64_has_accelerate.restype = c_int
 
         lib.fp64_neumaier_sum.argtypes = [c_dbl_p, c_i64]
         lib.fp64_neumaier_sum.restype = c_dbl
@@ -88,6 +104,20 @@ class _FP64NativeBackend:
 
         self._lib = lib
         self._avx2_fma = bool(lib.fp64_has_avx2_fma())
+        neon_fn = getattr(lib, "fp64_has_neon", None)
+        acc_fn = getattr(lib, "fp64_has_accelerate", None)
+        self._neon = bool(neon_fn()) if neon_fn is not None else False
+        self._accelerate = bool(acc_fn()) if acc_fn is not None else False
+        if self._accelerate and self._neon:
+            self._simd_backend = "neon+accelerate"
+        elif self._accelerate:
+            self._simd_backend = "accelerate"
+        elif self._avx2_fma:
+            self._simd_backend = "avx2+fma"
+        elif self._neon:
+            self._simd_backend = "neon"
+        else:
+            self._simd_backend = "scalar"
 
     def set_force_fallback(self, disabled: bool) -> None:
         self._force_fallback = disabled
@@ -97,12 +127,27 @@ class _FP64NativeBackend:
         return BackendStatus(
             native_loaded=self._lib is not None,
             avx2_fma_enabled=self._avx2_fma,
+            neon_enabled=self._neon,
+            accelerate_enabled=self._accelerate,
+            simd_backend=self._simd_backend,
             library_path=str(_LIB_PATH) if self._lib is not None else None,
         )
 
     @property
     def has_native(self) -> bool:
         return self._lib is not None
+
+    @property
+    def neon_enabled(self) -> bool:  # convenience
+        return self._neon
+
+    @property
+    def accelerate_enabled(self) -> bool:
+        return self._accelerate
+
+    @property
+    def simd_backend(self) -> str:
+        return self._simd_backend
 
     def neumaier_sum(self, x: Float64Array) -> float:
         arr = np.ascontiguousarray(x, dtype=np.float64).ravel()
@@ -330,6 +375,9 @@ def backend_info() -> dict[str, Any]:
     return {
         "native_loaded": st.native_loaded,
         "avx2_fma_enabled": st.avx2_fma_enabled,
+        "neon_enabled": st.neon_enabled,
+        "accelerate_enabled": st.accelerate_enabled,
+        "simd_backend": st.simd_backend,
         "library_path": st.library_path,
         "dtype": st.dtype,
     }

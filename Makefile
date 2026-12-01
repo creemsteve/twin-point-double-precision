@@ -1,6 +1,21 @@
 CXX ?= g++
-CXXFLAGS := -O3 -std=c++20 -fPIC -shared -Wall -Wextra -Werror
-ARCH_FLAGS := -mavx2 -mfma
+CXXFLAGS := -O3 -std=c++20 -fPIC -shared -Wall -Wextra -Werror -DACCELERATE_NEW_LAPACK
+ARCH_FLAGS :=
+LDFLAGS :=
+
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+ifeq ($(UNAME_M),arm64)
+  ARCH_FLAGS := -mcpu=native
+  ifeq ($(UNAME_S),Darwin)
+    LDFLAGS := -framework Accelerate
+  endif
+else ifeq ($(UNAME_M),aarch64)
+  ARCH_FLAGS := -mcpu=native
+else
+  ARCH_FLAGS := -mavx2 -mfma
+endif
 
 TARGET := src/fp64_moe/_libfp64_kernels.so
 SRC := csrc/fp64_kernels.cpp
@@ -13,7 +28,7 @@ kernels: $(TARGET)
 
 $(TARGET): $(SRC)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(ARCH_FLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) $(ARCH_FLAGS) $< -o $@ $(LDFLAGS)
 
 clean:
 	rm -f $(TARGET)

@@ -4,11 +4,28 @@
 #include <algorithm>
 #include <limits>
 
+// AVX2/FMA (x86)
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #define FP64_HAS_AVX2_FMA 1
 #else
 #define FP64_HAS_AVX2_FMA 0
+#endif
+
+// NEON (ARM)
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define FP64_HAS_NEON 1
+#else
+#define FP64_HAS_NEON 0
+#endif
+
+// Accelerate / cblas (macOS Apple Silicon)
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+#include <Accelerate/Accelerate.h>
+#define FP64_HAS_ACCELERATE 1
+#else
+#define FP64_HAS_ACCELERATE 0
 #endif
 
 extern "C" {
@@ -17,8 +34,15 @@ int fp64_has_avx2_fma() {
     return FP64_HAS_AVX2_FMA;
 }
 
+int fp64_has_neon() {
+    return FP64_HAS_NEON;
+}
+
+int fp64_has_accelerate() {
+    return FP64_HAS_ACCELERATE;
+}
+
 // Neumaier compensated summation (improved Kahan-Babuska).
-// Preserves precision even under heavy cancellation.
 double fp64_neumaier_sum(const double* x, int64_t n) {
     double sum = 0.0;
     double c = 0.0;
@@ -35,8 +59,7 @@ double fp64_neumaier_sum(const double* x, int64_t n) {
     return sum + c;
 }
 
-// Ogita-Rump-Oishi Dot2: Error-free TwoProd using FMA + Neumaier-style error accumulation.
-// Achieves ~106-bit intermediate precision for FP64 dot products.
+// Ogita-Rump-Oishi Dot2.
 double fp64_dot_compensated(const double* a, const double* b, int64_t n) {
     double sum = 0.0;
     double err = 0.0;
@@ -66,13 +89,22 @@ void fp64_gemm(
     double* C,
     int accumulate
 ) {
+    if (M <= 0 || N <= 0 || K <= 0) {
+        if (!accumulate && M > 0 && N > 0) {
+            std::memset(C, 0, static_cast<size_t>(M * N) * sizeof(double));
+        }
+        return;
+    }
     if (!accumulate) {
         std::memset(C, 0, static_cast<size_t>(M * N) * sizeof(double));
     }
-    if (M <= 0 || N <= 0 || K <= 0) {
-        return;
-    }
 
+#if FP64_HAS_ACCELERATE
+    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                (int)M, (int)N, (int)K,
+                1.0, A, (int)K, B, (int)N,
+                accumulate ? 1.0 : 0.0, C, (int)N);
+#elif FP64_HAS_AVX2_FMA
     constexpr int64_t MC = 64;
     constexpr int64_t NC = 64;
     constexpr int64_t KC = 128;
@@ -85,7 +117,6 @@ void fp64_gemm(
                 int64_t n_end = std::min(jc + NC, N);
 
                 int64_t i = ic;
-#if FP64_HAS_AVX2_FMA
                 for (; i + 4 <= m_end; i += 4) {
                     const double* a0 = A + (i + 0) * K;
                     const double* a1 = A + (i + 1) * K;
@@ -131,12 +162,10 @@ void fp64_gemm(
                         c3[j] = s3;
                     }
                 }
-#endif
                 for (; i < m_end; ++i) {
                     const double* ai = A + i * K;
                     double* ci = C + i * N;
                     int64_t j = jc;
-#if FP64_HAS_AVX2_FMA
                     for (; j + 4 <= n_end; j += 4) {
                         __m256d vc = _mm256_loadu_pd(ci + j);
                         for (int64_t k = kc; k < k_end; ++k) {
@@ -145,7 +174,6 @@ void fp64_gemm(
                         }
                         _mm256_storeu_pd(ci + j, vc);
                     }
-#endif
                     for (; j < n_end; ++j) {
                         double s = ci[j];
                         for (int64_t k = kc; k < k_end; ++k) {
@@ -157,6 +185,22 @@ void fp64_gemm(
             }
         }
     }
+#else
+    // Scalar fallback
+    for (int64_t i = 0; i < M; ++i) {
+        const double* ai = A + i * K;
+        double* ci = C + i * N;
+        for (int64_t j = 0; j < N; ++j) {
+            double s = accumulate ? ci[j] : 0.0;
+            // if not accumulate, C already zeroed; but keep correctness
+            if (!accumulate) s = 0.0;
+            for (int64_t k = 0; k < K; ++k) {
+                s = std::fma(ai[k], B[k * N + j], s);
+            }
+            ci[j] = s;
+        }
+    }
+#endif
 }
 
 // Row-major GEMM with transposed B: C[M, N] = (accumulate ? C : 0) + A[M, K] * B[N, K]^T
@@ -169,19 +213,27 @@ void fp64_gemm_nt(
     double* C,
     int accumulate
 ) {
+    if (M <= 0 || N <= 0 || K <= 0) {
+        if (!accumulate && M > 0 && N > 0) {
+            std::memset(C, 0, static_cast<size_t>(M * N) * sizeof(double));
+        }
+        return;
+    }
     if (!accumulate) {
         std::memset(C, 0, static_cast<size_t>(M * N) * sizeof(double));
     }
-    if (M <= 0 || N <= 0 || K <= 0) {
-        return;
-    }
 
+#if FP64_HAS_ACCELERATE
+    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                (int)M, (int)N, (int)K,
+                1.0, A, (int)K, B, (int)K,
+                accumulate ? 1.0 : 0.0, C, (int)N);
+#elif FP64_HAS_AVX2_FMA
     for (int64_t i = 0; i < M; ++i) {
         const double* ai = A + i * K;
         double* ci = C + i * N;
         for (int64_t j = 0; j < N; ++j) {
             const double* bj = B + j * K;
-#if FP64_HAS_AVX2_FMA
             __m256d vsum0 = _mm256_setzero_pd();
             __m256d vsum1 = _mm256_setzero_pd();
             int64_t k = 0;
@@ -206,19 +258,48 @@ void fp64_gemm_nt(
                 acc = std::fma(ai[k], bj[k], acc);
             }
             ci[j] += acc;
+        }
+    }
 #else
+    // NEON path (if available) for dot accumulation
+#if FP64_HAS_NEON
+    for (int64_t i = 0; i < M; ++i) {
+        const double* ai = A + i * K;
+        double* ci = C + i * N;
+        for (int64_t j = 0; j < N; ++j) {
+            const double* bj = B + j * K;
+            float64x2_t vsum = vdupq_n_f64(0.0);
+            int64_t k = 0;
+            for (; k + 2 <= K; k += 2) {
+                float64x2_t va = vld1q_f64(ai + k);
+                float64x2_t vb = vld1q_f64(bj + k);
+                vsum = vfmaq_f64(vsum, va, vb);
+            }
+            double acc = vgetq_lane_f64(vsum, 0) + vgetq_lane_f64(vsum, 1);
+            for (; k < K; ++k) {
+                acc = std::fma(ai[k], bj[k], acc);
+            }
+            ci[j] += acc;
+        }
+    }
+#else
+    for (int64_t i = 0; i < M; ++i) {
+        const double* ai = A + i * K;
+        double* ci = C + i * N;
+        for (int64_t j = 0; j < N; ++j) {
+            const double* bj = B + j * K;
             double acc = 0.0;
             for (int64_t k = 0; k < K; ++k) {
                 acc = std::fma(ai[k], bj[k], acc);
             }
             ci[j] += acc;
-#endif
         }
     }
+#endif
+#endif
 }
 
-// Compensated RMSNorm forward:
-// out[r, c] = x[r, c] * inv_rms[r] * weight[c]
+// Compensated RMSNorm forward
 void fp64_rmsnorm_forward(
     int64_t rows,
     int64_t dim,
@@ -232,7 +313,6 @@ void fp64_rmsnorm_forward(
         const double* xr = x + r * dim;
         double* orow = out + r * dim;
 
-        // Neumaier compensated sum of squares for full 53-bit significand precision
         double sq_sum = 0.0;
         double sq_c = 0.0;
         for (int64_t c = 0; c < dim; ++c) {
@@ -260,6 +340,14 @@ void fp64_rmsnorm_forward(
             __m256d vw = _mm256_loadu_pd(weight + c);
             __m256d vy = _mm256_mul_pd(_mm256_mul_pd(vx, vinv), vw);
             _mm256_storeu_pd(orow + c, vy);
+        }
+#elif FP64_HAS_NEON
+        float64x2_t vinv = vdupq_n_f64(inv_rms);
+        for (; c + 2 <= dim; c += 2) {
+            float64x2_t vx = vld1q_f64(xr + c);
+            float64x2_t vw = vld1q_f64(weight + c);
+            float64x2_t vy = vmulq_f64(vmulq_f64(vx, vinv), vw);
+            vst1q_f64(orow + c, vy);
         }
 #endif
         for (; c < dim; ++c) {
@@ -312,6 +400,12 @@ void fp64_softmax_forward(
             __m256d ve = _mm256_loadu_pd(orow + c);
             _mm256_storeu_pd(orow + c, _mm256_mul_pd(ve, vinv));
         }
+#elif FP64_HAS_NEON
+        float64x2_t vinv = vdupq_n_f64(inv_denom);
+        for (; c + 2 <= cols; c += 2) {
+            float64x2_t ve = vld1q_f64(orow + c);
+            vst1q_f64(orow + c, vmulq_f64(ve, vinv));
+        }
 #endif
         for (; c < cols; ++c) {
             orow[c] *= inv_denom;
@@ -326,7 +420,40 @@ void fp64_swiglu_forward(
     const double* up,
     double* out
 ) {
-    for (int64_t i = 0; i < n; ++i) {
+    int64_t i = 0;
+#if FP64_HAS_AVX2_FMA
+    for (; i + 4 <= n; i += 4) {
+        // scalar exp per lane for accuracy, NEON/AVX not for exp
+        for (int64_t t = 0; t < 4; ++t) {
+            double g = gate[i + t];
+            double sig;
+            if (g >= 0.0) {
+                sig = 1.0 / (1.0 + std::exp(-g));
+            } else {
+                double eg = std::exp(g);
+                sig = eg / (1.0 + eg);
+            }
+            out[i + t] = (g * sig) * up[i + t];
+        }
+    }
+#elif FP64_HAS_NEON
+    for (; i + 2 <= n; i += 2) {
+        double g0 = gate[i];
+        double g1 = gate[i + 1];
+        double sig0, sig1;
+        if (g0 >= 0.0) sig0 = 1.0 / (1.0 + std::exp(-g0));
+        else { double eg = std::exp(g0); sig0 = eg / (1.0 + eg); }
+        if (g1 >= 0.0) sig1 = 1.0 / (1.0 + std::exp(-g1));
+        else { double eg = std::exp(g1); sig1 = eg / (1.0 + eg); }
+        float64x2_t vsig = vdupq_n_f64(sig0);
+        vsig = vsetq_lane_f64(sig1, vsig, 1);
+        float64x2_t vg = vld1q_f64(gate + i);
+        float64x2_t vu = vld1q_f64(up + i);
+        float64x2_t vo = vmulq_f64(vmulq_f64(vg, vsig), vu);
+        vst1q_f64(out + i, vo);
+    }
+#endif
+    for (; i < n; ++i) {
         double g = gate[i];
         double sig;
         if (g >= 0.0) {
@@ -339,9 +466,7 @@ void fp64_swiglu_forward(
     }
 }
 
-// Half-split RoPE application:
-// x shape: [batch_seq, n_heads, head_dim]
-// cos_tab, sin_tab shape: [batch_seq, head_dim / 2]
+// Half-split RoPE application
 void fp64_rope_apply(
     int64_t batch_seq,
     int64_t n_heads,
@@ -365,12 +490,21 @@ void fp64_rope_apply(
                 __m256d x1 = _mm256_loadu_pd(xh + half + d);
                 __m256d vc = _mm256_loadu_pd(c_row + d);
                 __m256d vs = _mm256_loadu_pd(s_row + d);
-                // o0 = x0 * c - x1 * s
                 __m256d o0 = _mm256_fmsub_pd(x0, vc, _mm256_mul_pd(x1, vs));
-                // o1 = x0 * s + x1 * c
                 __m256d o1 = _mm256_fmadd_pd(x0, vs, _mm256_mul_pd(x1, vc));
                 _mm256_storeu_pd(oh + d, o0);
                 _mm256_storeu_pd(oh + half + d, o1);
+            }
+#elif FP64_HAS_NEON
+            for (; d + 2 <= half; d += 2) {
+                float64x2_t x0 = vld1q_f64(xh + d);
+                float64x2_t x1 = vld1q_f64(xh + half + d);
+                float64x2_t vc = vld1q_f64(c_row + d);
+                float64x2_t vs = vld1q_f64(s_row + d);
+                float64x2_t o0 = vsubq_f64(vmulq_f64(x0, vc), vmulq_f64(x1, vs));
+                float64x2_t o1 = vaddq_f64(vmulq_f64(x0, vs), vmulq_f64(x1, vc));
+                vst1q_f64(oh + d, o0);
+                vst1q_f64(oh + half + d, o1);
             }
 #endif
             for (; d < half; ++d) {

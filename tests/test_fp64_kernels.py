@@ -10,7 +10,7 @@ from fp64_moe.ops import precompute_rope_tables
 def test_native_avx2_fma_loaded() -> None:
     st = BACKEND.status()
     assert st.native_loaded is True
-    assert st.avx2_fma_enabled is True
+    assert st.avx2_fma_enabled or st.neon_enabled or st.accelerate_enabled
     assert st.dtype == "float64"
 
 
