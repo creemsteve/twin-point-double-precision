@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Literal, get_args
+
+import numpy as np
+
+
+Precision = Literal["fp64", "fp32", "fp16", "fp8", "fp4", "int2", "int1"]
+PRECISIONS = get_args(Precision)
+QUANTIZED_PRECISIONS = ("fp8", "fp4", "int2", "int1")
 
 
 @dataclass
@@ -39,7 +46,7 @@ class MoEConfig:
 
 @dataclass
 class ModelConfig:
-    """Configuration for an FP64 Transformer (MoE or Dense Draft)."""
+    """Configuration for a Transformer (MoE or Dense Draft)."""
 
     name: str = "fp64-moe-target"
     vocab_size: int = 512
@@ -56,8 +63,11 @@ class ModelConfig:
     moe: MoEConfig | None = field(default_factory=MoEConfig)
     init_std: float = 0.02
     seed: int = 42
+    precision: Precision = "fp64"
 
     def __post_init__(self) -> None:
+        if self.precision not in PRECISIONS:
+            raise ValueError(f"precision must be one of {PRECISIONS}, got {self.precision!r}")
         if self.hidden_dim % self.num_heads != 0:
             raise ValueError("hidden_dim must be divisible by num_heads")
         if self.num_heads % self.num_kv_heads != 0:
@@ -70,11 +80,21 @@ class ModelConfig:
             raise ValueError("rms_norm_eps must be positive")
 
     @property
+    def parameter_dtype(self) -> np.dtype:
+        # The quantized modes emulate low-bit values in FP32 buffers.
+        return np.dtype({"fp64": np.float64, "fp16": np.float16}.get(self.precision, np.float32))
+
+    @property
+    def compute_dtype(self) -> np.dtype:
+        # Half precision saves storage. Reductions and gradients use at least FP32.
+        return np.result_type(self.parameter_dtype, np.float32)
+
+    @property
     def num_kv_groups(self) -> int:
         return self.num_heads // self.num_kv_heads
 
     @classmethod
-    def tiny_target(cls, vocab_size: int = 512, seed: int = 42) -> ModelConfig:
+    def tiny_target(cls, vocab_size: int = 512, seed: int = 42, *, precision: Precision = "fp64") -> ModelConfig:
         return cls(
             name="fp64-moe-tiny-target",
             vocab_size=vocab_size,
@@ -91,10 +111,11 @@ class ModelConfig:
                 expert_hidden_dim=192,
             ),
             seed=seed,
+            precision=precision,
         )
 
     @classmethod
-    def tiny_draft(cls, vocab_size: int = 512, seed: int = 101) -> ModelConfig:
+    def tiny_draft(cls, vocab_size: int = 512, seed: int = 101, *, precision: Precision = "fp64") -> ModelConfig:
         return cls(
             name="fp64-moe-tiny-draft",
             vocab_size=vocab_size,
@@ -112,10 +133,11 @@ class ModelConfig:
                 expert_hidden_dim=96,
             ),
             seed=seed,
+            precision=precision,
         )
 
     @classmethod
-    def small_target(cls, vocab_size: int = 1024, seed: int = 42) -> ModelConfig:
+    def small_target(cls, vocab_size: int = 1024, seed: int = 42, *, precision: Precision = "fp64") -> ModelConfig:
         return cls(
             name="fp64-moe-small-target",
             vocab_size=vocab_size,
@@ -132,10 +154,11 @@ class ModelConfig:
                 expert_hidden_dim=384,
             ),
             seed=seed,
+            precision=precision,
         )
 
     @classmethod
-    def small_draft(cls, vocab_size: int = 1024, seed: int = 101) -> ModelConfig:
+    def small_draft(cls, vocab_size: int = 1024, seed: int = 101, *, precision: Precision = "fp64") -> ModelConfig:
         return cls(
             name="fp64-moe-small-draft",
             vocab_size=vocab_size,
@@ -148,6 +171,7 @@ class ModelConfig:
             dense_intermediate_dim=256,
             moe=None,
             seed=seed,
+            precision=precision,
         )
 
     def to_dict(self) -> dict[str, Any]:

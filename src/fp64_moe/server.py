@@ -135,7 +135,7 @@ def create_app(
     app = FastAPI(
         title="Twin Point Double Precision",
         version="0.1.0",
-        description="Lossless FP64 speculative decoding server for Mixture-of-Experts LMs",
+        description="Lossless speculative decoding server for Mixture-of-Experts LMs",
     )
     app.state.target_model = target
     app.state.draft_model = draft
@@ -149,10 +149,13 @@ def create_app(
         return {
             "status": "ok",
             "model_id": cfg.model_id,
-            "compute_dtype": "float64",
+            "compute_dtype": target.config.compute_dtype.name,
             "backend": backend_info(),
             "target_model": {
                 "name": target.config.name,
+                "precision": target.config.precision,
+                "parameter_dtype": target.config.parameter_dtype.name,
+                "compute_dtype": target.config.compute_dtype.name,
                 "total_params": target.parameter_count(),
                 "active_params_per_token": target.active_parameter_count(),
                 "num_layers": target.config.num_layers,
@@ -161,6 +164,9 @@ def create_app(
             },
             "draft_model": {
                 "name": draft.config.name,
+                "precision": draft.config.precision,
+                "parameter_dtype": draft.config.parameter_dtype.name,
+                "compute_dtype": draft.config.compute_dtype.name,
                 "total_params": draft.parameter_count(),
                 "active_params_per_token": draft.active_parameter_count(),
                 "num_layers": draft.config.num_layers,
@@ -178,7 +184,9 @@ def create_app(
                     "id": cfg.model_id,
                     "object": "model",
                     "owned_by": "twin-point-double-precision",
-                    "dtype": "float64",
+                    "precision": target.config.precision,
+                    "dtype": target.config.parameter_dtype.name,
+                    "compute_dtype": target.config.compute_dtype.name,
                     "target_params": target.parameter_count(),
                     "draft_params": draft.parameter_count(),
                 }

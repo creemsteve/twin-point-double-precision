@@ -47,7 +47,7 @@ twin-point-double-precision serve --host 0.0.0.0 --port 8000 --preset tiny
 
 ## Engineering Invariants & Conventions
 
-1. **Strict FP64 Compute**: All model parameters, KV caches, router logits, attention scores, losses, and optimizer states must remain `np.float64` (C-contiguous where passed to C++ kernels). Use `as_fp64` / `assert_fp64` from `fp64_moe.ops` and avoid downcasting to `float32`/`float16`.
+1. **Model Precision**: FP64 is the default. Keep its model parameters, KV caches, activations, gradients, and optimizer states in `np.float64`, C-contiguous where passed to C++ kernels. The opt-in FP32 and FP16 modes use FP32 model math and optimizer state, with parameters and KV caches stored in the selected dtype. FP8, FP4, INT2, and INT1 emulate scaled quantization of weights and KV values in FP32 buffers. Speculative sampling and rejection probabilities remain FP64 in every mode.
 2. **C++ Kernel Parity & Warnings**: `Makefile` compiles `csrc/fp64_kernels.cpp` with `-Wall -Wextra -Werror -mavx2 -mfma`. Any kernel changes must compile cleanly with zero warnings, match the NumPy fallback (`FP64_MOE_DISABLE_NATIVE=1`), and handle arbitrary unaligned dimensions (`M`, `N`, `K`, `dim`).
 3. **Analytical Gradient Exactness**: Changes to forward/backward paths in `ops.py`, `attention.py`, `moe.py`, or `model.py` must pass `test_analytical_backward_matches_fp64_finite_differences` (central finite differences in FP64 with `rtol=1e-7`, `atol=1e-9`).
 4. **Speculative Decoding Correctness**:

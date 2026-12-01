@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from .backend import Float64Array
+from .ops import FloatArray
 from .config import ModelConfig
 
 
 class LayerKVCache:
-    """Pre-allocated FP64 KV cache for a single transformer layer."""
+    """Pre-allocated KV cache for a single transformer layer."""
 
     def __init__(
         self,
@@ -15,16 +15,17 @@ class LayerKVCache:
         max_seq_len: int,
         num_kv_heads: int,
         head_dim: int,
+        dtype: np.dtype | type = np.float64,
     ) -> None:
         self.batch_size = batch_size
         self.max_seq_len = max_seq_len
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
-        self.k = np.zeros((batch_size, max_seq_len, num_kv_heads, head_dim), dtype=np.float64)
-        self.v = np.zeros((batch_size, max_seq_len, num_kv_heads, head_dim), dtype=np.float64)
+        self.k = np.zeros((batch_size, max_seq_len, num_kv_heads, head_dim), dtype=dtype)
+        self.v = np.zeros((batch_size, max_seq_len, num_kv_heads, head_dim), dtype=dtype)
         self.seq_len = 0
 
-    def append(self, k_new: Float64Array, v_new: Float64Array) -> tuple[Float64Array, Float64Array]:
+    def append(self, k_new: FloatArray, v_new: FloatArray) -> tuple[FloatArray, FloatArray]:
         """Append new K/V tokens of shape [B, T_new, H_kv, D] and return full prefix views."""
         t_new = k_new.shape[1]
         end = self.seq_len + t_new
@@ -47,7 +48,7 @@ class LayerKVCache:
 
 
 class KVCache:
-    """Multi-layer FP64 KV cache supporting exact rollback for speculative decoding."""
+    """Multi-layer KV cache supporting exact rollback for speculative decoding."""
 
     def __init__(self, config: ModelConfig, batch_size: int = 1) -> None:
         self.config = config
@@ -59,6 +60,7 @@ class KVCache:
                 max_seq_len=config.max_seq_len,
                 num_kv_heads=config.num_kv_heads,
                 head_dim=config.head_dim,
+                dtype=config.parameter_dtype,
             )
             for _ in range(config.num_layers)
         ]
@@ -70,9 +72,9 @@ class KVCache:
     def update(
         self,
         layer_idx: int,
-        k_new: Float64Array,
-        v_new: Float64Array,
-    ) -> tuple[Float64Array, Float64Array]:
+        k_new: FloatArray,
+        v_new: FloatArray,
+    ) -> tuple[FloatArray, FloatArray]:
         return self.layers[layer_idx].append(k_new, v_new)
 
     def truncate(self, new_len: int) -> None:

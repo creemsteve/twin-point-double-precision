@@ -20,7 +20,9 @@ endif
 TARGET := src/fp64_moe/_libfp64_kernels.so
 SRC := csrc/fp64_kernels.cpp
 
-.PHONY: all kernels clean test bench
+.PHONY: all kernels clean test bench studio
+
+PYTHON ?= python3
 
 all: kernels
 
@@ -38,3 +40,6 @@ test: kernels
 
 bench: kernels
 	python3 scripts/demo_benchmark.py
+
+studio:
+	PYTHONPATH=src "$(PYTHON)" -m fp64_moe.studio_ui

@@ -3,8 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+from numpy.typing import NDArray
 
 from .backend import BACKEND, Float64Array
+
+
+FloatArray = NDArray[np.float16 | np.float32 | np.float64]
 
 
 def as_fp64(arr: np.ndarray | list | float) -> Float64Array:
@@ -12,64 +16,99 @@ def as_fp64(arr: np.ndarray | list | float) -> Float64Array:
     return np.ascontiguousarray(arr, dtype=np.float64)
 
 
-def assert_fp64(*arrays: Float64Array) -> None:
+def assert_fp64(*arrays: FloatArray) -> None:
     for a in arrays:
         if a.dtype != np.float64:
             raise TypeError(f"FP64 enforcement error: expected float64, got {a.dtype}")
 
 
+def _compute_dtype(*arrays: FloatArray) -> np.dtype:
+    if any(a.dtype not in (np.float16, np.float32, np.float64) for a in arrays):
+        raise TypeError("Expected float16, float32, or float64 tensors")
+    return np.result_type(np.float32, *(a.dtype for a in arrays))
+
+
+def matmul(a: FloatArray, b: FloatArray) -> FloatArray:
+    """Dispatch FP64 to its existing backend and lower precisions to NumPy FP32."""
+    dtype = _compute_dtype(a, b)
+    if dtype == np.float64:
+        return BACKEND.matmul(a, b)
+    return np.matmul(a, b, dtype=dtype)
+
+
 def linear_forward(
-    x: Float64Array,
-    weight: Float64Array,
-    bias: Float64Array | None = None,
-) -> Float64Array:
-    """Compute y = x @ weight.T (+ bias) in FP64 using native AVX2/FMA GEMM_NT."""
-    assert_fp64(x, weight)
+    x: FloatArray,
+    weight: FloatArray,
+    bias: FloatArray | None = None,
+) -> FloatArray:
+    """Compute y = x @ weight.T (+ bias) in the selected compute dtype."""
+    dtype = _compute_dtype(x, weight) if bias is None else _compute_dtype(x, weight, bias)
     orig_shape = x.shape
     in_dim = orig_shape[-1]
     out_dim = weight.shape[0]
     if weight.shape[1] != in_dim:
         raise ValueError(f"Linear weight shape {weight.shape} incompatible with input {orig_shape}")
     rows = x.size // in_dim
-    x2d = np.ascontiguousarray(x.reshape(rows, in_dim), dtype=np.float64)
-    out = BACKEND.gemm_nt(x2d, weight)
+    x2d = np.ascontiguousarray(x.reshape(rows, in_dim), dtype=dtype)
+    if dtype == np.float64:
+        out = BACKEND.gemm_nt(x2d, weight)
+    else:
+        out = np.matmul(x2d, weight.T, dtype=dtype)
     if bias is not None:
-        assert_fp64(bias)
         out += bias[None, :]
     return out.reshape(*orig_shape[:-1], out_dim)
 
 
 def rmsnorm_forward(
-    x: Float64Array,
-    weight: Float64Array,
+    x: FloatArray,
+    weight: FloatArray,
     eps: float = 1e-12,
-) -> tuple[Float64Array, Float64Array]:
-    assert_fp64(x, weight)
-    return BACKEND.rmsnorm_forward(x, weight, eps)
+) -> tuple[FloatArray, FloatArray]:
+    dtype = _compute_dtype(x, weight)
+    if dtype == np.float64:
+        return BACKEND.rmsnorm_forward(x, weight, eps)
+    x = x.astype(dtype, copy=False)
+    inv_rms = 1.0 / np.sqrt(np.mean(x * x, axis=-1) + eps)
+    return (x * inv_rms[..., None]) * weight, inv_rms
 
 
-def softmax_forward(x: Float64Array) -> Float64Array:
-    assert_fp64(x)
-    return BACKEND.softmax_forward(x)
+def softmax_forward(x: FloatArray) -> FloatArray:
+    dtype = _compute_dtype(x)
+    if dtype == np.float64:
+        return BACKEND.softmax_forward(x)
+    x = x.astype(dtype, copy=False)
+    exp = np.exp(x - np.max(x, axis=-1, keepdims=True))
+    return exp / np.sum(exp, axis=-1, keepdims=True)
 
 
-def log_softmax_forward(x: Float64Array) -> Float64Array:
-    assert_fp64(x)
+def log_softmax_forward(x: FloatArray) -> FloatArray:
+    x = x.astype(_compute_dtype(x), copy=False)
     m = np.max(x, axis=-1, keepdims=True)
     shifted = x - m
     log_sum_exp = np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
     return shifted - log_sum_exp
 
 
-def swiglu_forward(gate: Float64Array, up: Float64Array) -> Float64Array:
-    assert_fp64(gate, up)
-    return BACKEND.swiglu_forward(gate, up)
+def swiglu_forward(gate: FloatArray, up: FloatArray) -> FloatArray:
+    dtype = _compute_dtype(gate, up)
+    if dtype == np.float64:
+        return BACKEND.swiglu_forward(gate, up)
+    if gate.shape != up.shape:
+        raise ValueError(f"swiglu shape mismatch: {gate.shape} vs {up.shape}")
+    gate = gate.astype(dtype, copy=False)
+    return (gate * _sigmoid(gate)) * up
 
 
-def silu_and_grad(x: Float64Array) -> tuple[Float64Array, Float64Array]:
-    """Return (silu(x), d_silu/dx) in FP64."""
-    assert_fp64(x)
-    sig = np.where(x >= 0.0, 1.0 / (1.0 + np.exp(-x)), np.exp(x) / (1.0 + np.exp(x)))
+def _sigmoid(x: FloatArray) -> FloatArray:
+    # Computing exp(-abs(x)) keeps both branches finite for large FP32 logits.
+    exp = np.exp(-np.abs(x))
+    return np.where(x >= 0.0, 1.0, exp) / (1.0 + exp)
+
+
+def silu_and_grad(x: FloatArray) -> tuple[FloatArray, FloatArray]:
+    """Return (silu(x), d_silu/dx) in the compute dtype."""
+    x = x.astype(_compute_dtype(x), copy=False)
+    sig = _sigmoid(x)
     silu = x * sig
     grad = sig * (1.0 + x * (1.0 - sig))
     return silu, grad
@@ -79,7 +118,7 @@ def precompute_rope_tables(
     max_seq_len: int,
     head_dim: int,
     theta: float = 10000.0,
-) -> tuple[Float64Array, Float64Array]:
+) -> tuple[FloatArray, FloatArray]:
     """Compute exact FP64 cosine and sine RoPE tables of shape [max_seq_len, head_dim // 2]."""
     half = head_dim // 2
     idx = np.arange(0, half, dtype=np.float64)
@@ -90,24 +129,31 @@ def precompute_rope_tables(
 
 
 def apply_rope(
-    x: Float64Array,
-    cos_tab: Float64Array,
-    sin_tab: Float64Array,
-) -> Float64Array:
-    assert_fp64(x, cos_tab, sin_tab)
-    return BACKEND.rope_apply(x, cos_tab, sin_tab)
+    x: FloatArray,
+    cos_tab: FloatArray,
+    sin_tab: FloatArray,
+) -> FloatArray:
+    dtype = _compute_dtype(x, cos_tab, sin_tab)
+    if dtype == np.float64:
+        return BACKEND.rope_apply(x, cos_tab, sin_tab)
+    half = x.shape[-1] // 2
+    x = x.astype(dtype, copy=False)
+    x0, x1 = x[..., :half], x[..., half:]
+    cos = cos_tab[..., None, :]
+    sin = sin_tab[..., None, :]
+    return np.concatenate((x0 * cos - x1 * sin, x1 * cos + x0 * sin), axis=-1)
 
 
 def cross_entropy_loss(
-    logits: Float64Array,
+    logits: FloatArray,
     targets: np.ndarray,
-) -> tuple[float, Float64Array]:
-    """Compute mean FP64 cross-entropy loss and d_logits.
+) -> tuple[float, FloatArray]:
+    """Compute mean cross-entropy loss and d_logits.
 
-    logits: [N, V] float64
+    logits: [N, V] floating point
     targets: [N] int64 (negative values ignored as padding)
     """
-    assert_fp64(logits)
+    logits = logits.astype(_compute_dtype(logits), copy=False)
     n, v = logits.shape
     targets = np.asarray(targets, dtype=np.int64).reshape(-1)
     if targets.shape[0] != n:
@@ -121,9 +167,12 @@ def cross_entropy_loss(
 
     valid_idx = np.nonzero(valid_mask)[0]
     valid_targets = targets[valid_idx]
-    p_true = np.maximum(probs[valid_idx, valid_targets], 1e-300)
-    losses = -np.log(p_true)
-    loss = BACKEND.neumaier_sum(losses) / float(valid_count)
+    if logits.dtype == np.float64:
+        p_true = np.maximum(probs[valid_idx, valid_targets], 1e-300)
+        loss = BACKEND.neumaier_sum(-np.log(p_true)) / float(valid_count)
+    else:
+        # Log-softmax avoids taking the log of a probability that rounded to zero.
+        loss = -np.mean(log_softmax_forward(logits)[valid_idx, valid_targets])
 
     d_logits[valid_idx, :] = probs[valid_idx, :]
     d_logits[valid_idx, valid_targets] -= 1.0
@@ -141,7 +190,7 @@ class FP64PrecisionTracker:
     checks_performed: int = 0
     history_drift: list[float] = field(default_factory=list)
 
-    def observe_probs(self, probs: Float64Array) -> float:
+    def observe_probs(self, probs: FloatArray) -> float:
         sums = np.sum(probs, axis=-1)
         drift = float(np.max(np.abs(sums - 1.0)))
         self.max_prob_sum_drift = max(self.max_prob_sum_drift, drift)
@@ -153,7 +202,7 @@ class FP64PrecisionTracker:
             self.history_drift.pop(0)
         return drift
 
-    def observe_activations(self, x: Float64Array) -> None:
+    def observe_activations(self, x: FloatArray) -> None:
         if not np.all(np.isfinite(x)):
             self.nan_or_inf_events += 1
             return

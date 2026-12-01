@@ -24,7 +24,8 @@ def _filter_logits_fp64(
         probs[int(np.argmax(logits))] = 1.0
         return probs
 
-    scaled = logits / float(temperature)
+    # Sampling and rejection correction keep FP64 probabilities for every model precision.
+    scaled = logits.astype(np.float64, copy=False) / float(temperature)
     if top_k > 0 and top_k < scaled.shape[0]:
         kth = np.partition(scaled, -top_k)[-top_k]
         scaled = np.where(scaled >= kth, scaled, -np.inf)

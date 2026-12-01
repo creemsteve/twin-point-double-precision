@@ -13,6 +13,7 @@ A modular foundation for training, analyzing, and serving **FP64 (`float64`) Mix
 
 - **`csrc/fp64_kernels.cpp`** (`_libfp64_kernels.so`): C++20 AVX2+FMA (`_mm256_fmadd_pd`) kernels for blocked `gemm` / `gemm_nt`, Neumaier sum, `Dot2`, compensated RMSNorm, compensated Softmax, SwiGLU, and half-split RoPE.
 - **`src/fp64_moe/backend.py` & `ops.py`**: `ctypes` native kernel bridge with automatic NumPy `float64` fallback and `FP64PrecisionTracker`.
+- **`src/fp64_moe/cuda_backend.py`**: Optional Linux cuBLAS backend for native FP64 matrix multiplication.
 - **`src/fp64_moe/attention.py` & `kv_cache.py`**: Grouped-Query Attention with FP64 RoPE, causal masking for multi-token verification, and pre-allocated `KVCache` with $O(1)$ rollback (`truncate`).
 - **`src/fp64_moe/moe.py`**: Sparse Top-K MoE layer with DeepSeekMoE-style always-active shared experts, optional capacity-factor dropping, Switch load-balancing auxiliary loss, and router z-loss.
 - **`src/fp64_moe/model.py` & `train.py`**: `FP64MoETransformer` with checkpoint save/load (`weights_fp64.npz` + `config.json`), `FP64AdamW`, and KL distillation loss (`compute_kl_distillation_loss`).
@@ -28,12 +29,120 @@ make kernels
 # Run full test suite
 pytest -v
 
-# Run end-to-end FP64 training + speculative decoding benchmark
+# Run end-to-end FP64 training + speculative decoding benchmark; saves a report under checkpoints/
 python3 scripts/demo_benchmark.py
 
 # Launch the speculative decoding server
 fp64-moe serve --host 0.0.0.0 --port 8000 --preset tiny
 ```
+
+`fp64-moe benchmark` also saves a timestamped JSON report in `checkpoints/` by default. Use `--results-dir` to select a different output folder.
+
+## Model Precision
+
+FP64 is the default. The Python API, CLI, and Training Studio also support
+FP32, mixed-precision FP16, and four emulated low-bit modes.
+
+| Option | Parameters and KV cache | Forward, gradients, and AdamW state |
+| --- | --- | --- |
+| `fp64` | float64 | float64 |
+| `fp32` | float32 | float32 |
+| `fp16` | float16 | float32 |
+| `fp8` | Scaled E4M3FN values in FP32 buffers | float32 |
+| `fp4` | Scaled E2M1 values in FP32 buffers | float32 |
+| `int2` (`2` on the CLI) | Four signed levels in FP32 buffers | float32 |
+| `int1` (`1` on the CLI) | Two signed levels in FP32 buffers | float32 |
+
+The emulated formats round weights per row and KV values per token and head.
+INT2 uses levels of ±1 and ±⅓ times the row's peak magnitude. INT1 uses ± the
+peak magnitude. Empty or all-zero vectors stay zero. Low-bit training uses
+straight-through gradients for rounding. The FP32 buffers and checkpoint
+arrays use four bytes per value, so emulation does not deliver packed storage
+or native low-bit acceleration.
+
+The lower-precision model paths use NumPy. Speculative sampling and rejection
+probabilities use FP64 in all modes.
+
+```bash
+fp64-moe init-checkpoint --out-dir checkpoints/fp32 --precision fp32
+fp64-moe benchmark --precision fp8
+fp64-moe serve --target-ckpt checkpoints/fp32/target --precision int2
+```
+
+In Python, pass `precision="fp32"` to `ModelConfig` or a preset such as
+`ModelConfig.tiny_target(precision="fp32")`. Checkpoints store their precision in
+`config.json`. Older checkpoints default to FP64. Supply `--precision` or
+`load_checkpoint(path, precision="fp16")` to convert checkpoint weights on load.
+
+## Native CUDA FP64 on Linux
+
+Install the NVIDIA driver and matching CUDA runtime and cuBLAS libraries, then make those libraries visible to the Linux dynamic loader. The backend can load CUDA 11, 12, or 13. For a Tesla K80 (Kepler, compute capability 3.7), use CUDA **11.4** with the **R470** driver. [NVIDIA R470 release notes](https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-470-82-00/index.html) · [NVIDIA architecture compatibility matrix](https://docs.nvidia.com/datacenter/tesla/drivers/latest/cuda-toolkit-driver-and-architecture-matrix.html)
+
+```bash
+# If the CUDA libraries are outside the loader's standard paths, add their directory.
+export LD_LIBRARY_PATH="/usr/local/cuda-11.4/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export FP64_MOE_CUDA_DEVICE=0
+fp64-moe info
+fp64-moe serve --preset tiny
+```
+
+`info` reports the active `cuda_device` (indexed after `CUDA_VISIBLE_DEVICES`). If CUDA initialization fails, `cuda_error` explains the failure and matrix products use the CPU. Set `FP64_MOE_DISABLE_NATIVE=1` to force NumPy. The CUDA backend loads the installed libraries directly, so it needs neither `nvcc` nor a Python GPU package.
+
+cuBLAS runs projection, attention, and gradient matrix products in FP64. It reuses a device workspace for matrix products that fit within 64 MiB, including alignment. Parameters, KV caches, and optimizer state live in host memory. Matrix products transfer their inputs and outputs, and the remaining operations run on the CPU. Transfer overhead can outweigh GPU compute gains on small workloads.
+
+Run `FP64_MOE_CUDA_DEVICE=0 python3 -m pytest -q tests/test_cuda_backend.py` to check CUDA matrix-product parity. Build the CPU kernels with `make kernels` before running the full suite on the same host.
+
+## Question-answering benchmarks
+
+`fp64-moe benchmark-qa` runs locally and prints a JSON report with scores on a 0–100 scale and prediction coverage. It saves a timestamped report in `checkpoints/` by default, plus generated answers when running with a checkpoint; set `--results-dir` to choose another folder. Download a labeled split from [QuAC](https://quac.ai/) or [TriviaQA](https://nlp.cs.washington.edu/triviaqa/).
+
+```bash
+# Generate and score a small QuAC run using a trained FP64 checkpoint
+fp64-moe benchmark-qa quac --data val_v0.2.json \
+  --target-ckpt checkpoints/target --limit 5 --save-predictions quac-answers.json
+
+# Score saved predictions for TriviaQA's Wikipedia development split
+fp64-moe benchmark-qa triviaqa --data triviaqa/qa/wikipedia-dev.json \
+  --predictions triviaqa-answers.json
+
+# Generate with the original TriviaQA evidence files
+fp64-moe benchmark-qa triviaqa --data triviaqa/qa/wikipedia-dev.json \
+  --target-ckpt checkpoints/target --evidence-dir triviaqa/evidence --limit 20
+```
+
+- **QuAC** reports filtered and unfiltered token F1, human equivalence by question and dialogue (HEQQ and HEQD), and unanswerable accuracy. The scorer accepts official dialogue JSONL and reports yes/no and follow-up accuracy when those labels are supplied. Generated turns use earlier model answers as dialogue history. A limit selects whole dialogues. [QuAC evaluation protocol](https://quac.ai/)
+- **TriviaQA** reports normalized exact match and token F1 against the best accepted alias. Use a JSON object mapping IDs to answer strings. Wikipedia uses `QuestionId`, and Web uses `QuestionId--Filename` for each evidence document. Verified splits use their question and document flags. For reading comprehension, point `--evidence-dir` to the extracted directory containing `wikipedia/` and `web/`. Without this option, checkpoint generation answers from the question alone. A limit selects scoring examples, which are question/document pairs for Web. [TriviaQA evaluation protocol](https://github.com/mandarjoshi90/triviaqa#evaluation)
+
+Checkpoint evaluation uses greedy decoding and reserves `--max-answer-tokens` (default 64) within the checkpoint's context window. Long inputs keep a prefix of the passage or evidence and, for QuAC, the newest complete dialogue turns that fit. The report counts prompts affected by truncation. Saved answers can be scored again with `--predictions` using the same data and limit.
+
+## Python Training Studio
+
+The cross-platform desktop studio is written in Python and uses Tk's native widgets. It runs on macOS, Windows, and Linux with Python 3.11+, Tk, and the project dependencies installed. Start it with `make studio`, `python3 -m fp64_moe.studio_ui`, or the installed `fp64-moe-studio` command. Choose checkpoint and settings folders in the **System** tab; the selections are remembered between launches. You can also set them at launch with `fp64-moe-studio --output-dir /path/to/checkpoints --settings-dir /path/to/settings` (or the same options after `train-gui`).
+
+Open the **Benchmarks** tab to evaluate QuAC or TriviaQA. Choose a labeled dataset and either a predictions file or a checkpoint folder. A checkpoint saved during the current Studio session is also available through **Use latest training checkpoint**. The tab starts with a limit of five QuAC dialogues or TriviaQA examples. Clear the limit to evaluate the full split. Reports and generated answers are saved automatically in the selected checkpoint folder; the export buttons can also save copies elsewhere.
+
+1. **Training data.** Use the built-in harbor story, paste up to 2 MiB of text, or open **Input Data** to add files and folders. Folders include supported files in their subfolders. The list is saved between launches, and removing an entry removes only its reference. Select **Use for training** to train on the combined corpus. Keep the source files available and unchanged until the run ends.
+2. **Model settings.** Choose Practice (189,504 parameters), Tiny (2,889,344 parameters), Small, Small Draft, Medium, Large, or Custom. The picker shows total and active parameters, layer count, and expert routing for each preset, plus suggested CPU core and RAM requirements. These RAM estimates include FP64 model and optimizer state with room for training scratch space; actual needs vary with context length and batch size. A GPU is optional. Custom lets you set model width, layer count, routed expert count, and experts selected per token; its parameter and hardware details update with your choices. Adjust training steps, context length, batch size, learning rate, and seed as needed.
+3. **Train.** Watch loss, throughput, and time spent importing, scanning, setting up the model, training, and validating. Leave **Validate every N steps** blank for automatic validation, or set a step interval. Studio always validates on the first and final steps of a completed run. For longer runs, try increasing **Excerpts per step** and compare training throughput and memory use.
+4. **Results.** Completed checkpoints are saved locally, and the studio can generate a continuation from a prompt.
+
+Studio imports these training sources locally.
+
+Studio keeps extracted PDF text in a hidden `.pdf-text-cache` folder inside the selected checkpoint folder. This saves extraction time on later runs with the same source. You can delete that folder between runs to reclaim space. For image-only PDFs, Studio processes up to four OCR pages at once and preserves page order.
+
+| Input | Formats and behavior |
+| --- | --- |
+| Documents and web | PDF, modern Word including DOCX, DOCM, DOTX and DOTM, HTML/XHTML, and OpenDocument text, slides, sheets, drawings, templates, and flat XML equivalents. SVG contributes its text elements. |
+| Slides and spreadsheets | PowerPoint PPTX, PPTM, PPSX and POTX. Excel XLSX, XLSM, XLTX and XLTM contribute cached cell values. |
+| Ebooks and messages | EPUB, FictionBook FB2/FBZ, EML, MBOX, and MHTML web archives. EPUB follows the book's reading order. Email contributes subjects and readable bodies. |
+| Offline Wikipedia | Kiwix/openZIM archives (`.zim`). Install with `python3 -m pip install -e ".[zim]"`, then add the archive in **Input Data**. Studio reads HTML articles locally and skips redirect entries and media. It stages the extracted text on disk for training, so large archives need temporary space for the resulting corpus. |
+| Text, code, and datasets | Plain text, Markdown, AsciiDoc, reStructuredText, LaTeX, CSV/TSV, JSON/JSON Lines, YAML, TOML, XML, SQL, logs, subtitles, and common programming languages. Jupyter notebooks contribute source and Markdown cells. Text files retain their delimiters and quoting, including names like `data.csv.gz` and `corpus.jsonl.xz`. Gzip, BZIP2, and XZ are supported for recognized text extensions. UTF-16 and UTF-32 text with a byte-order mark is converted to UTF-8. |
+| Legacy Office and iWork | RTF, DOC/DOT, PPT/PPS/POT, PPSM/POTM, XLS/XLT/XLSB, WordPerfect, Microsoft Works, Pages, Keynote, and Numbers files that LibreOffice can open. Install [LibreOffice](https://www.libreoffice.org/download/download-libreoffice/) for these imports. Export unsupported iWork versions or folder-style packages from Apple’s app as DOCX, PPTX, or XLSX. |
+| Other ebooks | DRM-free MOBI, AZW/AZW3/AZW4, PRC, LIT, LRF, and CHM. Install [Calibre](https://calibre-ebook.com/download) and make `ebook-convert` available to Studio. |
+| Images with text | PNG, JPEG, TIFF, BMP, WebP, and GIF. Install [Tesseract](https://tesseract-ocr.github.io/) and add it to `PATH`. PDFs with no extractable text also use OCR when Poppler's `pdftoppm` is on `PATH`. For PDFs that mix text layers and scans, Studio uses the existing text layers. |
+| Columnar datasets | Parquet, Arrow IPC, and Feather V2. Install with `python3 -m pip install -e ".[columnar]"`. Studio represents the data as one JSON object per row. |
+
+The app trains locally. Completed runs save `config.json` and `weights_fp64.npz` under `~/.fp64-moe/checkpoints` by default. Studio preferences are saved under `~/.fp64-moe` unless you choose another settings folder. The desktop UI uses IBM Plex when installed, with a system font fallback. Its shell, forms, and buttons follow the [Carbon Gray 10 theme](https://www.carbondesignsystem.com/building-blocks/foundations/color/tokens).
 
 ## License
 

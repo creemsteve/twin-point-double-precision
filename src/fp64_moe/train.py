@@ -5,17 +5,18 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
-from .backend import Float64Array
+from .config import QUANTIZED_PRECISIONS, Precision
 from .model import FP64MoETransformer
-from .ops import log_softmax_forward, softmax_forward
+from .ops import FloatArray, log_softmax_forward, softmax_forward
+from .quantization import quantize
 
 
 class FP64AdamW:
-    """AdamW optimizer in FP64 with Neumaier-compensated parameter updates."""
+    """AdamW optimizer in the model compute dtype with Neumaier-compensated parameter updates."""
 
     def __init__(
         self,
-        params: dict[str, Float64Array],
+        params: dict[str, FloatArray],
         lr: float = 1e-3,
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-12,
@@ -32,21 +33,21 @@ class FP64AdamW:
         self.compensated_update = compensated_update
         self.step_count = 0
 
-        self.m: dict[str, Float64Array] = {
-            k: np.zeros_like(v, dtype=np.float64) for k, v in params.items()
+        self.m: dict[str, FloatArray] = {
+            k: np.zeros_like(v, dtype=np.result_type(v.dtype, np.float32)) for k, v in params.items()
         }
-        self.v: dict[str, Float64Array] = {
-            k: np.zeros_like(v, dtype=np.float64) for k, v in params.items()
+        self.v: dict[str, FloatArray] = {
+            k: np.zeros_like(v, dtype=np.result_type(v.dtype, np.float32)) for k, v in params.items()
         }
-        self.comp: dict[str, Float64Array] = {
-            k: np.zeros_like(v, dtype=np.float64) for k, v in params.items()
+        self.comp: dict[str, FloatArray] = {
+            k: np.zeros_like(v, dtype=np.result_type(v.dtype, np.float32)) for k, v in params.items()
         }
 
-    def step(self, grads: dict[str, Float64Array]) -> float:
-        """Apply one FP64 AdamW step and return the pre-clip global gradient L2 norm."""
+    def step(self, grads: dict[str, FloatArray], *, precision: Precision = "fp64") -> float:
+        """Apply one AdamW step and return the pre-clip global gradient L2 norm."""
         sq_norm = 0.0
         for name in self.params:
-            g = grads[name]
+            g = grads[name].astype(self.m[name].dtype, copy=False)
             sq_norm += float(np.sum(g * g))
         grad_norm = float(np.sqrt(sq_norm))
 
@@ -59,7 +60,7 @@ class FP64AdamW:
         bc2 = 1.0 - (self.beta2 ** self.step_count)
 
         for name, param in self.params.items():
-            g = grads[name] * clip_coef
+            g = grads[name].astype(self.m[name].dtype, copy=False) * clip_coef
             m = self.m[name]
             v = self.v[name]
             m[:] = self.beta1 * m + (1.0 - self.beta1) * g
@@ -67,21 +68,22 @@ class FP64AdamW:
 
             m_hat = m / bc1
             v_hat = v / bc2
-            delta = -self.lr * (m_hat / (np.sqrt(v_hat) + self.eps) + self.weight_decay * param)
+            weights = param.astype(m.dtype, copy=False)
+            delta = -self.lr * (m_hat / (np.sqrt(v_hat) + self.eps) + self.weight_decay * weights)
 
             if self.compensated_update:
-                # Neumaier-style compensated accumulation into FP64 weights
+                # Carry the rounding error from writing back to parameter storage.
                 c = self.comp[name]
                 y = delta + c
-                t = param + y
+                t = quantize((weights + y).astype(param.dtype, copy=False), precision)
                 c[:] = np.where(
-                    np.abs(param) >= np.abs(y),
-                    (param - t) + y,
-                    (y - t) + param,
+                    np.abs(weights) >= np.abs(y),
+                    (weights - t) + y,
+                    (y - t) + weights,
                 )
                 param[...] = t
             else:
-                param[...] += delta
+                param[...] = quantize((weights + delta).astype(param.dtype, copy=False), precision)
 
         return grad_norm
 
@@ -102,9 +104,13 @@ def train_step(
     input_ids: NDArray[np.int64] | list[list[int]],
     targets: NDArray[np.int64] | list[list[int]],
 ) -> TrainStepResult:
-    """Execute one FP64 forward + exact analytical backward + AdamW step."""
+    """Execute one forward + analytical backward + AdamW step."""
     metrics, grads = model.forward_with_loss(input_ids, targets, include_aux_loss=True)
-    grad_norm = optimizer.step(grads)
+    if model.config.precision in QUANTIZED_PRECISIONS:
+        # Apply the rounding residual inside the optimizer's compensated update.
+        grad_norm = optimizer.step(grads, precision=model.config.precision)
+    else:
+        grad_norm = optimizer.step(grads)
     return TrainStepResult(
         total_loss=metrics["total_loss"],
         ce_loss=metrics["ce_loss"],
@@ -116,11 +122,11 @@ def train_step(
 
 
 def compute_kl_distillation_loss(
-    student_logits: Float64Array,
-    teacher_logits: Float64Array,
+    student_logits: FloatArray,
+    teacher_logits: FloatArray,
     temperature: float = 1.0,
-) -> tuple[float, Float64Array]:
-    """Compute FP64 KL(P_teacher || P_student) and gradient w.r.t. student_logits."""
+) -> tuple[float, FloatArray]:
+    """Compute KL(P_teacher || P_student) and gradient w.r.t. student_logits."""
     t = float(temperature)
     p_teacher = softmax_forward(teacher_logits / t)
     log_p_teacher = log_softmax_forward(teacher_logits / t)

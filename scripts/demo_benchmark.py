@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
 import time
+
 import numpy as np
 
 from fp64_moe import (
@@ -14,6 +16,7 @@ from fp64_moe import (
     backend_info,
     train_step,
 )
+from fp64_moe.benchmark_results import save_benchmark_result
 
 
 def main() -> None:
@@ -83,6 +86,16 @@ def main() -> None:
     print(f"Speculative time:    {spec_stats.total_time_s*1000:.2f} ms ({speedup:.2f}x)")
     print(f"Max prob sum drift:  {spec_stats.max_prob_sum_drift:.3e} (FP64)")
     print(f"Target expert counts:{spec_stats.expert_counts}")
+    report = {
+        "prompt": prompt,
+        "generated": tok.decode(spec_tokens),
+        "exact_greedy_match": spec_tokens == base_tokens,
+        "speedup": speedup,
+        "speculative": spec_stats.to_dict(),
+        "autoregressive": base_stats.to_dict(),
+    }
+    result_path = save_benchmark_result(Path("checkpoints"), "demo", report)
+    print(f"Benchmark results saved to {result_path}")
 
 
 if __name__ == "__main__":

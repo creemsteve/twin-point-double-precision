@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import ctypes
 import os
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+
+from .cuda_backend import CudaGemm
 
 Float64Array = NDArray[np.float64]
 
@@ -23,10 +26,12 @@ class BackendStatus:
     simd_backend: str = "scalar"
     library_path: str | None = None
     dtype: str = "float64"
+    cuda_device: int | None = None
+    cuda_error: str | None = None
 
 
 class _FP64NativeBackend:
-    """C++20 AVX2/FMA FP64 kernel bridge with transparent NumPy fallback."""
+    """Native CPU and optional CUDA FP64 kernels with NumPy fallback."""
 
     def __init__(self) -> None:
         self._lib: ctypes.CDLL | None = None
@@ -34,8 +39,25 @@ class _FP64NativeBackend:
         self._neon: bool = False
         self._accelerate: bool = False
         self._simd_backend: str = "scalar"
+        self._cuda: CudaGemm | None = None
+        self._cuda_error: str | None = None
         self._force_fallback: bool = os.environ.get("FP64_MOE_DISABLE_NATIVE", "0") == "1"
         self._load()
+        self._load_cuda()
+
+    def _load_cuda(self) -> None:
+        # CUDA is opt-in so existing runs retain their CPU dispatch and numerical behavior.
+        device = os.environ.get("FP64_MOE_CUDA_DEVICE")
+        if device is None or self._force_fallback or self._cuda is not None or self._cuda_error is not None:
+            return
+        try:
+            index = int(device)
+            if not 0 <= index < 2**31:
+                raise ValueError("CUDA device index is out of range")
+            self._cuda = CudaGemm(index)
+        except (RuntimeError, ValueError) as exc:
+            self._cuda_error = f"FP64_MOE_CUDA_DEVICE={device!r}: {exc}"
+            warnings.warn(f"{self._cuda_error}. Using CPU matrix products.", RuntimeWarning, stacklevel=2)
 
     def _load(self) -> None:
         if self._force_fallback or not _LIB_PATH.exists():
@@ -122,20 +144,23 @@ class _FP64NativeBackend:
     def set_force_fallback(self, disabled: bool) -> None:
         self._force_fallback = disabled
         self._load()
+        self._load_cuda()
 
     def status(self) -> BackendStatus:
         return BackendStatus(
-            native_loaded=self._lib is not None,
+            native_loaded=self.has_native,
             avx2_fma_enabled=self._avx2_fma,
             neon_enabled=self._neon,
             accelerate_enabled=self._accelerate,
             simd_backend=self._simd_backend,
             library_path=str(_LIB_PATH) if self._lib is not None else None,
+            cuda_device=self._cuda.device if self._cuda is not None and not self._force_fallback else None,
+            cuda_error=self._cuda_error,
         )
 
     @property
     def has_native(self) -> bool:
-        return self._lib is not None
+        return self._lib is not None or (self._cuda is not None and not self._force_fallback)
 
     @property
     def neon_enabled(self) -> bool:  # convenience
@@ -192,34 +217,7 @@ class _FP64NativeBackend:
         out: Float64Array | None = None,
         accumulate: bool = False,
     ) -> Float64Array:
-        aa = np.ascontiguousarray(a, dtype=np.float64)
-        bb = np.ascontiguousarray(b, dtype=np.float64)
-        if aa.ndim != 2 or bb.ndim != 2 or aa.shape[1] != bb.shape[0]:
-            raise ValueError(f"Incompatible shapes for gemm: {aa.shape} and {bb.shape}")
-        m, k = aa.shape
-        n = bb.shape[1]
-        if out is None:
-            out = np.zeros((m, n), dtype=np.float64)
-            accumulate = False
-        else:
-            if out.dtype != np.float64 or not out.flags["C_CONTIGUOUS"]:
-                raise TypeError("out must be C-contiguous float64")
-        if self._lib is not None:
-            self._lib.fp64_gemm(
-                m,
-                n,
-                k,
-                aa.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                bb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                1 if accumulate else 0,
-            )
-            return out
-        if accumulate:
-            out += aa @ bb
-        else:
-            np.matmul(aa, bb, out=out)
-        return out
+        return self._gemm(a, b, out, accumulate, transpose_b=False)
 
     def gemm_nt(
         self,
@@ -229,20 +227,38 @@ class _FP64NativeBackend:
         accumulate: bool = False,
     ) -> Float64Array:
         """Compute A[M, K] @ B[N, K]^T -> C[M, N]."""
+        return self._gemm(a, b, out, accumulate, transpose_b=True)
+
+    def _gemm(
+        self,
+        a: Float64Array,
+        b: Float64Array,
+        out: Float64Array | None,
+        accumulate: bool,
+        *,
+        transpose_b: bool,
+    ) -> Float64Array:
         aa = np.ascontiguousarray(a, dtype=np.float64)
         bb = np.ascontiguousarray(b, dtype=np.float64)
-        if aa.ndim != 2 or bb.ndim != 2 or aa.shape[1] != bb.shape[1]:
-            raise ValueError(f"Incompatible shapes for gemm_nt: {aa.shape} and {bb.shape}")
+        inner_axis = 1 if transpose_b else 0
+        if aa.ndim != 2 or bb.ndim != 2 or aa.shape[1] != bb.shape[inner_axis]:
+            operation = "gemm_nt" if transpose_b else "gemm"
+            raise ValueError(f"Incompatible shapes for {operation}: {aa.shape} and {bb.shape}")
         m, k = aa.shape
-        n = bb.shape[0]
+        n = bb.shape[1 - inner_axis]
         if out is None:
-            out = np.zeros((m, n), dtype=np.float64)
+            out = np.empty((m, n), dtype=np.float64)
             accumulate = False
-        else:
-            if out.dtype != np.float64 or not out.flags["C_CONTIGUOUS"]:
-                raise TypeError("out must be C-contiguous float64")
-        if self._lib is not None:
-            self._lib.fp64_gemm_nt(
+        elif out.dtype != np.float64 or not out.flags.c_contiguous or not out.flags.writeable:
+            raise TypeError("out must be writable C-contiguous float64")
+        elif out.shape != (m, n):
+            raise ValueError(f"out must have shape {(m, n)}, got {out.shape}")
+
+        if self._cuda is not None and not self._force_fallback:
+            self._cuda.multiply(aa, bb, out, transpose_b=transpose_b, accumulate=accumulate)
+        elif self._lib is not None:
+            kernel = self._lib.fp64_gemm_nt if transpose_b else self._lib.fp64_gemm
+            kernel(
                 m,
                 n,
                 k,
@@ -251,11 +267,26 @@ class _FP64NativeBackend:
                 out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 1 if accumulate else 0,
             )
-            return out
-        if accumulate:
-            out += aa @ bb.T
         else:
-            np.matmul(aa, bb.T, out=out)
+            rhs = bb.T if transpose_b else bb
+            if accumulate:
+                out += aa @ rhs
+            else:
+                np.matmul(aa, rhs, out=out)
+        return out
+
+    def matmul(self, a: Float64Array, b: Float64Array) -> Float64Array:
+        """Offload dense backward and batched attention products when CUDA is active."""
+        # All model batch dimensions match. Let NumPy handle vector and broadcast semantics.
+        if (
+            self._cuda is None or self._force_fallback or a.ndim < 2 or b.ndim < 2
+            or a.shape[:-2] != b.shape[:-2] or a.shape[-1] != b.shape[-2]
+        ):
+            return np.matmul(a, b)
+        aa = np.ascontiguousarray(a, dtype=np.float64)
+        bb = np.ascontiguousarray(b, dtype=np.float64)
+        out = np.empty((*aa.shape[:-1], bb.shape[-1]), dtype=np.float64)
+        self._cuda.multiply(aa, bb, out)
         return out
 
     def rmsnorm_forward(
@@ -380,4 +411,6 @@ def backend_info() -> dict[str, Any]:
         "simd_backend": st.simd_backend,
         "library_path": st.library_path,
         "dtype": st.dtype,
+        "cuda_device": st.cuda_device,
+        "cuda_error": st.cuda_error,
     }

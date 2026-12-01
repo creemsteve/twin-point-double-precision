@@ -34,14 +34,16 @@ class ByteTokenizer:
         return self.special.eos_id
 
     def encode(self, text: str, add_bos: bool = True, add_eos: bool = False) -> list[int]:
-        tokens: list[int] = []
+        tokens = self.encode_bytes(text.encode("utf-8", errors="replace"))
         if add_bos:
-            tokens.append(self.special.bos_id)
-        for b in text.encode("utf-8", errors="replace"):
-            tokens.append(self._byte_offset + b)
+            tokens.insert(0, self.special.bos_id)
         if add_eos:
             tokens.append(self.special.eos_id)
         return tokens
+
+    def encode_bytes(self, data: bytes) -> list[int]:
+        """Encode a byte window, which may start or end inside a UTF-8 character."""
+        return [self._byte_offset + byte for byte in data]
 
     def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
         raw = bytearray()

@@ -1,0 +1,1005 @@
+{
+  "Domain": "Wikipedia",
+  "Data": [
+    {
+      "QuestionId": "triviaqa_verified_24",
+      "Question": "Who wrote the novel Evening Class?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Maeve Binchy"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_44",
+      "Question": "19969 was the Chinese year of which creature?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Rat"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_51",
+      "Question": "What was Prince's last No 1 of the 80s?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Batdance"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_75",
+      "Question": "In what decade were video recorders first developed?",
+      "Answer": {
+        "NormalizedAliases": [
+          "50s"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_106",
+      "Question": "Brooks Robinson and Carl Yastrzemski hold the major league baseball record for playing the greatest number of seasons with the same team. How many years did they play-- and with what teams?",
+      "Answer": {
+        "NormalizedAliases": [
+          "23 years. Third baseman Robinson played with the Baltimore Orioles from 1955 to 1977; Carl Yastrzemski, outfielder/first baseman, played with the Boston Red Sox from 1961 to 1983"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_149",
+      "Question": "Who won the Oscar for directing It Happened One Night?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Frank Capra"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_179",
+      "Question": "Which actor bought the island of Tetiaroa?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Marlon Brando"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_188",
+      "Question": "Which country did Albert Einstein move to as the Nazis rose to power?",
+      "Answer": {
+        "NormalizedAliases": [
+          "America"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_221",
+      "Question": "What is the actual title of Leonardo da Vinci's Mona Lisa?",
+      "Answer": {
+        "NormalizedAliases": [
+          "La Gioconda"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_227",
+      "Question": "Shakespeare wrote that \"brevity is the soul of wit.\" What did noted wit Dorothy Parker say it was?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The soul of lingerie"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_284",
+      "Question": "In which country was the Russian Revolutionary Leon Trotsky murdered?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Mexico"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_314",
+      "Question": "In ancient Athens, what tree was considered sacred -- with all its fruit belonging to the state, and death the penalty for anyone caught cutting one down?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The olive tree"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_335",
+      "Question": "Who directed Good Morning Vietnam?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Barry Levinson"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_357",
+      "Question": "Who took the assumed name Sebastian Melmoth when living in Paris?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Oscar Wilde"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_383",
+      "Question": "What are the international registration letters for a vehicle form Jordan?",
+      "Answer": {
+        "NormalizedAliases": [
+          "HKJ"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_410",
+      "Question": "What did Arthur Blessitt carry with him on an around-the-world walk taking in 277 nations?",
+      "Answer": {
+        "NormalizedAliases": [
+          "A wooden cross"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_414",
+      "Question": "In which state was Charles Schulz born?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Minnesota"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_443",
+      "Question": "What instrument is associated with Illinois-born John Lewis?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Piano"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_471",
+      "Question": "What was the highest rank Charles Lindbergh attained?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Brigadier General"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_565",
+      "Question": "What are the international registration letters of a vehicle from Sri Lanka?",
+      "Answer": {
+        "NormalizedAliases": [
+          "CL"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_575",
+      "Question": "Who wrote the novel Watership Down?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Richard Adams"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_648",
+      "Question": "Who played the young Obi-Wan Kenobi in the Star Wars prequel?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Ewan McGregor"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_672",
+      "Question": "What is Sean Connery's profession in The Name of the Rose?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Friar"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_673",
+      "Question": "In which film did Jodie Foster play FBI agent Clarice Starling?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The Silence of the Lambs"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_701",
+      "Question": "Who wrote the lyrics for the song form Notting Hill sung by Elvis Costello?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Herbert Kretzmer"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_717",
+      "Question": "Who was the voice of O'Malley in The Aristocats?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Phil Harris"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_743",
+      "Question": "What was the name of NATO spokesman in the 1999 Kosovo crisis?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Jamie Shea"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_790",
+      "Question": "Which country does the airline Transkei Airways come from?",
+      "Answer": {
+        "NormalizedAliases": [
+          "South Africa"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_850",
+      "Question": "Who became Queen of the Netherlands in 1980?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Beatrix"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_867",
+      "Question": "Which team in the 80s won the Super Bowl by the biggest margin?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Chicago Bears"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_926",
+      "Question": "In which decade did the Super Bowl begin?",
+      "Answer": {
+        "NormalizedAliases": [
+          "1960s"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_970",
+      "Question": "What was Elton John's first album to enter the US charts at No 1?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Captain Fantastic And The Brown Dirt Cowboy"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1000",
+      "Question": "Who did the Americans recognize as ruler of Vietnam in 1950 when the Soviets acknowledged Ho Chi Min?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Bao Dai"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1077",
+      "Question": "Which cartoons are associated with Kim Casalli?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Love Is"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1081",
+      "Question": "\"Who described a Hollywood studio set as, \"\"The biggest train set a boy ever had?\"\"\"",
+      "Answer": {
+        "NormalizedAliases": [
+          "Orson Wells"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1137",
+      "Question": "Bourgas international airport is in which country?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Bulgaria"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1166",
+      "Question": "Who was the only 20th century President to get stuck in the White House bath tub as he was so big?",
+      "Answer": {
+        "NormalizedAliases": [
+          "William Howard Taft"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1198",
+      "Question": "\"Who succeeded \"\"Anwar Sadat as President of Egypt?\"",
+      "Answer": {
+        "NormalizedAliases": [
+          "Hosni Mubarak"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1219",
+      "Question": "Which show, starring Robert Preston and Barbara Cook on Broadway?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The Music Man"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1223",
+      "Question": "Which American city saw the premiere of Sunset Boulevard?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Los Angeles"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1235",
+      "Question": "Which 90s revival hit shares its name with a gangster city?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Chicago"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1266",
+      "Question": "Which winter sports venue, home of the Cresta Run, has hosted two Olympic Games in the 20th century?",
+      "Answer": {
+        "NormalizedAliases": [
+          "St. Moritz"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1318",
+      "Question": "Who had an 80s No 1 with Like A Prayer?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Madonna"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1331",
+      "Question": "In which decade of the 20th century was Anne Archer born?",
+      "Answer": {
+        "NormalizedAliases": [
+          "1940s"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1358",
+      "Question": "Who had an 80s No 1 with Lady?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Kenny Rogers"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1361",
+      "Question": "Who wrote the novel The Power and The Glory?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Graham Greene"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1376",
+      "Question": "Which Scottish border town was the scene of a jumbo jet disaster?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Lockerbie"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1386",
+      "Question": "Who replaced Erich Honecker as GDR head of state?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Egon Krenz"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1433",
+      "Question": "Who was Butch Cassidy's partner?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The Sundance Kid"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1453",
+      "Question": "In which decade was the National University, San Diego, California founded?",
+      "Answer": {
+        "NormalizedAliases": [
+          "1970s"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1479",
+      "Question": "Who wrote the children's classic The Lion, The Witch and The Wardrobe?",
+      "Answer": {
+        "NormalizedAliases": [
+          "C. S. Lewis"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1507",
+      "Question": "What was St. Petersburg called for most of the 20th century?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Leningrad"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1545",
+      "Question": "Of which country is Vientiane the capital?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Laos"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1546",
+      "Question": "Who was the Mongol ruler who conquered Persia, Azerbaijan, Armenia, and Georgia in the 14th Century?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Tamerlane"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1600",
+      "Question": "Which two colors appear on the flag of Greece?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Blue and white"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1607",
+      "Question": "Which group had most seats in the European Parliament after the 1989 election - the left, the centre or the right?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The Left"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1664",
+      "Question": "Who succeeded Henry I as king of England in 1135?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Stephan"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1671",
+      "Question": "In which year was Ulster incorporated into the UK, under the Home Rule Act?",
+      "Answer": {
+        "NormalizedAliases": [
+          "1920"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1673",
+      "Question": "Which is the lower house of the British parliament?",
+      "Answer": {
+        "NormalizedAliases": [
+          "House of Commons"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1703",
+      "Question": "What is the term used when a sitting MP is removed as the candidate for a forthcoming election?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Deselection"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1721",
+      "Question": "What collective name is given to the first ten amendments to the US constitution?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Bill of Rights"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1723",
+      "Question": "In which year did Mikhail Gorbachev resign as Soviet president?",
+      "Answer": {
+        "NormalizedAliases": [
+          "1991"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1729",
+      "Question": "Which author had the real name Charles Dodgson?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Lewis Carroll"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1733",
+      "Question": "Which actor, comedian and singer was born David Daniel Kaminski?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Danny Kaye"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1736",
+      "Question": "\"What pen name was used by the Spanish orator Dolores Ibarruri, who said \"\"It is better to die on your feet than to live on your knees\"\"?\"",
+      "Answer": {
+        "NormalizedAliases": [
+          "La Pasionaria"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1774",
+      "Question": "Which flower has the same name as a diaphragm in the eye?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Iris"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1790",
+      "Question": "How many colors are there in the spectrum when white light is separated?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Seven"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1864",
+      "Question": "What is the scientific name for the human ''tail'?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Coccyx"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1885",
+      "Question": "What are the very narrow blood vessels which form a network between arteries and veins?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Capillaries"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1892",
+      "Question": "Which parts of the body are formed by the bones of the metatarsals and phalanges?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Feet"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1893",
+      "Question": "What is the fluid that lubricates and cushions the movable joints between the bones?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Synovial fluid"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1921",
+      "Question": "What is the substance produced by hard exercise and oxygen debt, causing stiffness in the muscles?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Lactic acid"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1926",
+      "Question": "Which Australian mammal lays eggs?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Duck-billed platypus"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_1947",
+      "Question": "What is the collective name for rain hail, snow, and sleet?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Precipitation"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2015",
+      "Question": "Which is the largest moon of Saturn?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Titan"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2026",
+      "Question": "Which planet takes almost 30 Earth years to orbit the sun?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Saturn"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2050",
+      "Question": "Who developed the 'aperture synthesis' method of radio astronomy?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Martin Ryle"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2089",
+      "Question": "In George Orwell's Animal Farm what type of animal was Napoleon?",
+      "Answer": {
+        "NormalizedAliases": [
+          "A pig"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2113",
+      "Question": "How is the gas Nitrous Oxide better known?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Laughing gas"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2122",
+      "Question": "If the cheetah is the fastest thing on four legs, what is the fastest on two legs?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The ostrich"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2128",
+      "Question": "Which famous footballer left Tottenham in 1992 to join Japanese side Grampus Eight?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Gary Lineker"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2143",
+      "Question": "Which comedy duo had a number one hit in the UK with The Stonk in 1991?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Hale And Pace"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2150",
+      "Question": "If you were born on Christmas day, what would your star sign be?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Capricorn"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2180",
+      "Question": "What is the tallest and thickest type of grass?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Bamboo"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2206",
+      "Question": "When Walt Disney's seven dwarfs went off to work in the mines, what were they looking for?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Diamonds"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2218",
+      "Question": "What were the christian names of Dr Jekyll and Mr Hyde?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Henry (Jekyll) and Edward (Hyde)"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2221",
+      "Question": "Fun Lovin' Criminals' hit Love Unlimited is a tribute to which singer?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Barry White"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2307",
+      "Question": "What cartoon characters are described as being three apples high?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The Smurfs"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2332",
+      "Question": "In which film did Robert De Niro play boxer Jake La Motta?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Raging Bull"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2340",
+      "Question": "As at the start of the 2002/03 season, who is the Premiership's all-time top scorer?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Alan Shearer"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2394",
+      "Question": "In which year did California become one of the United States of America?",
+      "Answer": {
+        "NormalizedAliases": [
+          "1850"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2396",
+      "Question": "Ti Amo means I Love You in which language?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Italian"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2429",
+      "Question": "What is the profession of a leprechaun?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Cobbler"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2434",
+      "Question": "What item of food inspired the idea for the computer game pac man?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Pizza"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2439",
+      "Question": "Nicknamed the Black Panther, who was the top scorer in the 1966 World Cup finals?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Eusebio"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2441",
+      "Question": "Who scored the last ever goal in an FA Cup semi-final replay?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Ryan Giggs"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2463",
+      "Question": "By what name was the serial killer Albert DeSalvo, who killed 13 women between 1962 and 1964, better known?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The Boston Strangler"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2477",
+      "Question": "What is the only American state which starts with the letter A but doesn't end with the letter A?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Arkansas"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2512",
+      "Question": "Which town had a clock which always told the time never too quickly, never too slowly?",
+      "Answer": {
+        "NormalizedAliases": [
+          "Trumpton"
+        ],
+        "HumanAnswers": []
+      }
+    },
+    {
+      "QuestionId": "triviaqa_verified_2515",
+      "Question": "In the world of politics, what was broadcast live on British television for the first time on 20th March 1990?",
+      "Answer": {
+        "NormalizedAliases": [
+          "The Budget"
+        ],
+        "HumanAnswers": []
+      }
+    }
+  ]
+}
