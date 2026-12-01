@@ -13,7 +13,7 @@ from .config import PRECISIONS, ModelConfig, Precision, ServerConfig, Speculativ
 from .model import FP64MoETransformer
 from .server import create_app
 from .speculative import SpeculativeDecoder, autoregressive_generate
-from .tokenizer import ByteTokenizer
+from .tokenizer import TOKENIZERS, TokenizerName, create_tokenizer
 
 
 def _load_or_create_models(
@@ -21,13 +21,18 @@ def _load_or_create_models(
     draft_ckpt: str | Path | None,
     preset: str = "tiny",
     precision: Precision | None = None,
+    tokenizer: TokenizerName | None = None,
 ) -> tuple[FP64MoETransformer, FP64MoETransformer]:
     if target_ckpt:
         target = FP64MoETransformer.load_checkpoint(target_ckpt, precision=precision)
+        if tokenizer is not None and tokenizer != target.config.tokenizer:
+            raise ValueError("The requested tokenizer differs from the target checkpoint")
     else:
         t_cfg = (
             ModelConfig.small_target() if preset == "small" else ModelConfig.tiny_target()
         )
+        if tokenizer == "ita2":
+            t_cfg = replace(t_cfg, vocab_size=create_tokenizer(tokenizer).vocab_size, tokenizer=tokenizer)
         target = FP64MoETransformer(replace(t_cfg, precision=precision or t_cfg.precision))
 
     if draft_ckpt:
@@ -38,7 +43,8 @@ def _load_or_create_models(
             if preset == "small"
             else ModelConfig.tiny_draft(vocab_size=target.config.vocab_size)
         )
-        draft = FP64MoETransformer(replace(d_cfg, precision=precision or target.config.precision))
+        draft = FP64MoETransformer(replace(d_cfg, precision=precision or target.config.precision,
+                                           tokenizer=target.config.tokenizer))
     return target, draft
 
 
@@ -92,6 +98,8 @@ def main() -> None:
     p_studio.add_argument("--settings-dir", type=Path, help="Choose where Studio settings are stored")
 
     for command in (p_info, p_init, p_bench, p_serve):
+        command.add_argument("--tokenizer", choices=TOKENIZERS,
+                             help="Text encoding for new models. Defaults to byte or the checkpoint tokenizer.")
         command.add_argument(
             "--precision", choices=PRECISIONS,
             type=lambda value: {"2": "int2", "1": "int1"}.get(value, value),
@@ -101,12 +109,13 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "info":
-        target, draft = _load_or_create_models(None, None, preset=args.preset, precision=args.precision)
+        target, draft = _load_or_create_models(None, None, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer)
         print(
             json.dumps(
                 {
                     "backend": backend_info(),
                     "precision": target.config.precision,
+                    "tokenizer": target.config.tokenizer,
                     "parameter_dtype": target.config.parameter_dtype.name,
                     "compute_dtype": target.config.compute_dtype.name,
                     "target_params": target.parameter_count(),
@@ -117,15 +126,15 @@ def main() -> None:
             )
         )
     elif args.command == "init-checkpoint":
-        target, draft = _load_or_create_models(None, None, preset=args.preset, precision=args.precision)
+        target, draft = _load_or_create_models(None, None, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer)
         target_dir = target.save_checkpoint(args.out_dir / "target")
         draft_dir = draft.save_checkpoint(args.out_dir / "draft")
         print(f"Saved {target.config.precision.upper()} checkpoints to {target_dir} and {draft_dir}")
     elif args.command == "benchmark":
         target, draft = _load_or_create_models(
-            args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision
+            args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
         )
-        tok = ByteTokenizer(vocab_size=target.config.vocab_size)
+        tok = create_tokenizer(target.config.tokenizer, target.config.vocab_size)
         prompt_ids = tok.encode(args.prompt)
         decoder = SpeculativeDecoder(target, draft)
         spec_tokens, spec_stats = decoder.generate(
@@ -148,6 +157,7 @@ def main() -> None:
         )
         report = {
             "target_precision": target.config.precision,
+            "tokenizer": target.config.tokenizer,
             "draft_precision": draft.config.precision,
             "exact_greedy_match": spec_tokens == base_tokens if args.temperature == 0.0 else None,
             "speedup": base_stats.total_time_s / max(spec_stats.total_time_s, 1e-12),
@@ -195,7 +205,7 @@ def main() -> None:
             print(f"Saved generated answers to {answers_path}")
     elif args.command == "serve":
         target, draft = _load_or_create_models(
-            args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision
+            args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
         )
         app = create_app(
             target_model=target,

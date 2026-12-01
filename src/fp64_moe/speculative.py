@@ -176,6 +176,8 @@ class SpeculativeDecoder:
         draft_model: FP64MoETransformer,
         default_config: SpeculativeConfig | None = None,
     ) -> None:
+        if target_model.config.tokenizer != draft_model.config.tokenizer:
+            raise ValueError("The target and draft must use the same tokenizer")
         if target_model.config.vocab_size != draft_model.config.vocab_size:
             raise ValueError(
                 f"Vocab mismatch: target={target_model.config.vocab_size}, "

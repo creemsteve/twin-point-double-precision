@@ -5,6 +5,8 @@ from typing import Any, Literal, get_args
 
 import numpy as np
 
+from .tokenizer import ITA2_VOCAB_SIZE, TOKENIZERS, TokenizerName
+
 
 Precision = Literal["fp64", "fp32", "fp16", "fp8", "fp4", "int2", "int1"]
 PRECISIONS = get_args(Precision)
@@ -64,8 +66,13 @@ class ModelConfig:
     init_std: float = 0.02
     seed: int = 42
     precision: Precision = "fp64"
+    tokenizer: TokenizerName = "byte"
 
     def __post_init__(self) -> None:
+        if self.tokenizer not in TOKENIZERS:
+            raise ValueError(f"Unknown tokenizer: {self.tokenizer!r}")
+        if self.tokenizer == "ita2" and self.vocab_size != ITA2_VOCAB_SIZE:
+            raise ValueError(f"ITA2 requires a vocabulary of {ITA2_VOCAB_SIZE} tokens")
         if self.precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}, got {self.precision!r}")
         if self.hidden_dim % self.num_heads != 0:

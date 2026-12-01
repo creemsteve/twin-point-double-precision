@@ -35,7 +35,7 @@ from .input_formats import COMPRESSED_SUFFIXES, DOCUMENT_SUFFIXES, extract_text,
 from .model import FP64MoETransformer
 from .ops import cross_entropy_loss
 from .speculative import autoregressive_generate
-from .tokenizer import ByteTokenizer
+from .tokenizer import ITA2Tokenizer, TokenizerName, create_tokenizer
 from .train import FP64AdamW, train_step
 
 MAX_DATA_BYTES = 2 * 1024 * 1024
@@ -162,6 +162,7 @@ class TrainingSettings(BaseModel):
     file_path: Path | None = None
     input_paths: tuple[Path, ...] = ()
     precision: Precision = "fp64"
+    tokenizer: TokenizerName = "byte"
     preset: Literal["practice", "tiny", "small", "small_draft", "medium", "large", "custom"] = "practice"
     custom_hidden_dim: int = Field(default=128, ge=32, le=1024, multiple_of=32)
     custom_layers: int = Field(default=4, ge=1, le=24)
@@ -534,7 +535,7 @@ def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
         return InputProgress("complete", len(corpus.files), destination, corpus.size, corpus.size)
 
 
-def _read_windows(data: BinaryIO | _FileCorpus, tokenizer: ByteTokenizer,
+def _read_windows(data: BinaryIO | _FileCorpus, token_offset: int,
                   starts: np.ndarray, window: int) -> np.ndarray:
     batch = np.empty((len(starts), window), dtype=np.int64)
     for index, start in enumerate(starts):
@@ -542,8 +543,8 @@ def _read_windows(data: BinaryIO | _FileCorpus, tokenizer: ByteTokenizer,
         excerpt = data.read(window)
         if len(excerpt) != window:
             raise ValueError("The training file changed during the run. Choose a stable file and try again.")
-        # ByteTokenizer is a direct offset mapping; vectorize it to avoid a Python loop per byte.
-        batch[index] = np.frombuffer(excerpt, dtype=np.uint8).astype(np.int64) + tokenizer._byte_offset
+        # UTF-8 bytes need the byte-token offset. The ITA2 spool already contains token IDs.
+        batch[index] = np.frombuffer(excerpt, dtype=np.uint8).astype(np.int64) + token_offset
     return batch
 
 
@@ -599,7 +600,8 @@ class TrainingStudio:
             byte_count = len(dataset)
             if byte_count > MAX_DATA_BYTES:
                 raise ValueError("Paste 2 MiB of text or less, or add files in Input Data.")
-            _check_dataset_size(byte_count, settings.context + 1)
+            if settings.tokenizer == "byte":
+                _check_dataset_size(byte_count, settings.context + 1)
 
         with self.lock:
             if self.run and self.run.status in ACTIVE:
@@ -696,6 +698,18 @@ class TrainingStudio:
              data: BinaryIO | _FileCorpus, size: int,
              cached_split: int | None = None) -> FP64MoETransformer | None:
         window = settings.context + 1
+        if settings.tokenizer == "ita2":
+            # Spool one ID per byte for random access without keeping the corpus in RAM.
+            with tempfile.TemporaryFile() as tokens:
+                with self._time_stage(run, "scan"):
+                    token_count = self._encode_ita2_corpus(data, size, tokens, run)
+                if token_count is None or run.cancel.is_set():
+                    return None
+                if token_count < 2 * window:
+                    raise ValueError(f"Add text or reduce context. This context needs at least {2 * window} ITA2 tokens.")
+                split = min(token_count * 9 // 10, token_count - window)
+                return self._fit_windows(run, settings, tokens, token_count, split, token_offset=0)
+
         _check_dataset_size(size, window)
         with self._time_stage(run, "scan"):
             if cached_split is None:
@@ -710,6 +724,41 @@ class TrainingStudio:
         if split is None or run.cancel.is_set():
             return None
 
+        return self._fit_windows(run, settings, data, size, split, token_offset=4)
+
+    def _encode_ita2_corpus(self, data: BinaryIO | _FileCorpus, size: int,
+                           tokens: BinaryIO, run: Run) -> int | None:
+        tokenizer = ITA2Tokenizer()
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        figures = False
+        scanned = 0
+        has_text = False
+        while scanned < size:
+            if run.cancel.is_set():
+                return None
+            chunk = data.read(min(DATA_CHUNK_BYTES, size - scanned))
+            if not chunk:
+                raise ValueError("The training file changed during the run. Choose a stable file and try again.")
+            offset = scanned - len(decoder.getstate()[0])
+            scanned += len(chunk)
+            try:
+                text = decoder.decode(chunk, final=scanned == size)
+            except UnicodeDecodeError as exc:
+                path = f" Affected file: {data.file_at(offset + exc.start)}" if isinstance(data, _FileCorpus) else ""
+                raise ValueError(f"Save the training file as UTF-8 plain text and try again.{path}") from exc
+            has_text = has_text or bool(text.strip())
+            ids, figures = tokenizer.encode_chunk(text, figures)
+            tokens.write(bytes(ids))
+            with self.lock:
+                run.scanned_bytes = scanned
+        if not has_text:
+            raise ValueError("Choose a training file that contains some text.")
+        return tokens.tell()
+
+    def _fit_windows(self, run: Run, settings: TrainingSettings, data: BinaryIO | _FileCorpus,
+                     size: int, split: int, *, token_offset: int) -> FP64MoETransformer | None:
+        window = settings.context + 1
+        vocab_size = create_tokenizer(settings.tokenizer).vocab_size
         if settings.preset == "custom":
             if settings.custom_experts_per_tok > settings.custom_experts:
                 raise ValueError("Routed experts per token cannot exceed the total expert count.")
@@ -717,31 +766,32 @@ class TrainingStudio:
             config = custom_model_config(
                 hidden_dim=settings.custom_hidden_dim, layers=settings.custom_layers,
                 experts=settings.custom_experts, experts_per_tok=settings.custom_experts_per_tok,
-                seed=settings.seed,
+                seed=settings.seed, vocab_size=vocab_size,
             )
         else:
-            config = PRESETS[settings.preset](vocab_size=STUDIO_VOCAB_SIZE, seed=settings.seed)
+            config = PRESETS[settings.preset](vocab_size=vocab_size, seed=settings.seed)
         # Small and practice presets default to 1024 positions; extend their RoPE tables and
         # KV caches when a longer training context is requested (up to the studio limit).
         config.precision = settings.precision
         config.max_seq_len = max(config.max_seq_len, settings.context)
-        tokenizer = ByteTokenizer(config.vocab_size)
+        config.tokenizer = settings.tokenizer
         rng = np.random.default_rng(settings.seed)
         last_start = size - split - window
-        # Integer spacing preserves byte offsets even in very large files.
+        # Integer spacing preserves offsets even in very large files.
         intervals = min(3, last_start)
         denominator = max(1, intervals)
         validation_starts = np.array(
             [split + i * last_start // denominator for i in range(intervals + 1)], dtype=np.int64
         )
-        held_out = _read_windows(data, tokenizer, validation_starts, window)
+        held_out = _read_windows(data, token_offset, validation_starts, window)
         with self._time_stage(run, "setup"):
             model = FP64MoETransformer(config)
             optimizer = FP64AdamW(model.named_parameters(), lr=settings.learning_rate)
 
         with self.lock:
-            run.summary = dict(run.summary, training_bytes=split,
-                               validation_bytes=size - split, parameters=model.parameter_count())
+            unit = "bytes" if settings.tokenizer == "byte" else "tokens"
+            run.summary = dict(run.summary, parameters=model.parameter_count(),
+                               **{f"training_{unit}": split, f"validation_{unit}": size - split})
             if not run.cancel.is_set():
                 run.status = "training"
 
@@ -754,7 +804,7 @@ class TrainingStudio:
             with self._time_stage(run, "train"):
                 started = time.monotonic()
                 starts = rng.integers(0, split - window + 1, size=settings.batch_size)
-                batch = _read_windows(data, tokenizer, starts, window)
+                batch = _read_windows(data, token_offset, starts, window)
                 result = train_step(model, optimizer, batch[:, :-1], batch[:, 1:])
                 speed = settings.batch_size * settings.context / max(time.monotonic() - started, 1e-9)
             val_loss = None
@@ -786,7 +836,7 @@ class TrainingStudio:
                     return None
                 with self.lock:
                     run.summary = dict(run.summary, dataset_bytes=data.size)
-                cached_split = data.cached_scan_split(settings.context + 1)
+                cached_split = data.cached_scan_split(settings.context + 1) if settings.tokenizer == "byte" else None
                 model = self._fit(run, settings, data, data.size, cached_split=cached_split)
                 data.validate(run.cancel)
                 return model
@@ -853,13 +903,13 @@ class TrainingStudio:
             model = FP64MoETransformer.load_checkpoint(checkpoint)
         except OSError as exc:
             raise ValueError("The saved checkpoint could not be opened.") from exc
-        tokenizer = ByteTokenizer(model.config.vocab_size)
+        tokenizer = create_tokenizer(model.config.tokenizer, model.config.vocab_size)
         prompt = tokenizer.encode(request.prompt)
         if len(prompt) + 80 > model.config.max_seq_len:
             raise ValueError("Shorten the prompt to leave room for a continuation.")
         generated, _ = autoregressive_generate(model, prompt, max_new_tokens=80, temperature=0.7,
                                                 top_k=16, seed=42, eos_token_id=tokenizer.eos_token_id)
-        return {"text": tokenizer.decode(generated)}
+        return {"text": tokenizer.decoder(prompt)(generated)}
 
 
 def serve_pipes(output_dir: Path) -> None:

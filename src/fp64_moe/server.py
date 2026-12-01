@@ -4,7 +4,7 @@ import json
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -15,7 +15,7 @@ from .backend import backend_info
 from .config import ModelConfig, ServerConfig, SpeculativeConfig
 from .model import FP64MoETransformer
 from .speculative import SpeculativeDecoder, SpeculativeStats, autoregressive_generate
-from .tokenizer import ByteTokenizer
+from .tokenizer import ByteTokenizer, ITA2Tokenizer, create_tokenizer
 
 
 class CompletionRequest(BaseModel):
@@ -119,16 +119,18 @@ def _format_chat_prompt(messages: list[ChatMessage]) -> str:
 def create_app(
     target_model: FP64MoETransformer | None = None,
     draft_model: FP64MoETransformer | None = None,
-    tokenizer: ByteTokenizer | None = None,
+    tokenizer: ByteTokenizer | ITA2Tokenizer | None = None,
     server_config: ServerConfig | None = None,
 ) -> FastAPI:
     """Create FastAPI speculative decoding server backed by FP64 MoE models."""
     cfg = server_config or ServerConfig()
     target = target_model or FP64MoETransformer(ModelConfig.tiny_target())
     draft = draft_model or FP64MoETransformer(
-        ModelConfig.tiny_draft(vocab_size=target.config.vocab_size)
+        replace(ModelConfig.tiny_draft(vocab_size=target.config.vocab_size), tokenizer=target.config.tokenizer)
     )
-    tok = tokenizer or ByteTokenizer(vocab_size=target.config.vocab_size)
+    tok = tokenizer or create_tokenizer(target.config.tokenizer, target.config.vocab_size)
+    if tok.name != target.config.tokenizer or tok.vocab_size != target.config.vocab_size:
+        raise ValueError("The tokenizer must match the target model configuration")
     decoder = SpeculativeDecoder(target, draft)
     metrics = ServerMetrics()
 
@@ -229,6 +231,7 @@ def create_app(
             )
 
             def event_stream() -> Iterator[str]:
+                decode_chunk = tok.decoder(prompt_ids)
                 last_stats: SpeculativeStats | None = None
                 for chunk in decoder.generate_stream(
                     prompt_ids=prompt_ids,
@@ -237,7 +240,7 @@ def create_app(
                     eos_token_id=tok.eos_token_id,
                 ):
                     last_stats = chunk.stats
-                    text_piece = tok.decode(chunk.token_ids, skip_special_tokens=True)
+                    text_piece = decode_chunk(chunk.token_ids)
                     payload = {
                         "id": req_id,
                         "object": "text_completion",
@@ -289,7 +292,7 @@ def create_app(
             )
 
         metrics.record(stats, used_speculative=req.use_speculative)
-        text = tok.decode(gen_ids, skip_special_tokens=True)
+        text = tok.decoder(prompt_ids)(gen_ids)
         finish_reason = (
             "stop" if (gen_ids and gen_ids[-1] == tok.eos_token_id) else "length"
         )
@@ -336,6 +339,7 @@ def create_app(
             )
 
             def chat_stream() -> Iterator[str]:
+                decode_chunk = tok.decoder(prompt_ids)
                 last_stats: SpeculativeStats | None = None
                 for idx, chunk in enumerate(
                     decoder.generate_stream(
@@ -346,7 +350,7 @@ def create_app(
                     )
                 ):
                     last_stats = chunk.stats
-                    text_piece = tok.decode(chunk.token_ids, skip_special_tokens=True)
+                    text_piece = decode_chunk(chunk.token_ids)
                     delta: dict[str, Any] = {"content": text_piece}
                     if idx == 0:
                         delta["role"] = "assistant"
@@ -400,7 +404,7 @@ def create_app(
             )
 
         metrics.record(stats, used_speculative=req.use_speculative)
-        text = tok.decode(gen_ids, skip_special_tokens=True)
+        text = tok.decoder(prompt_ids)(gen_ids)
         finish_reason = (
             "stop" if (gen_ids and gen_ids[-1] == tok.eos_token_id) else "length"
         )

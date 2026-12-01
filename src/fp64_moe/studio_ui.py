@@ -17,13 +17,13 @@ from threading import Event, Thread
 from tkinter import filedialog, font, messagebox, ttk
 
 from .config import PRECISIONS
+from .tokenizer import TOKENIZERS, create_tokenizer
 from .input_formats import INPUT_SUFFIXES
 from .qa_benchmark import evaluate_benchmark
 from .benchmark_results import save_benchmark_result
 from .studio import (
     PRESETS,
     SAMPLE_TEXT,
-    STUDIO_VOCAB_SIZE,
     InputProgress,
     SampleRequest,
     TrainingSettings,
@@ -80,17 +80,9 @@ def _load_preferences(path: Path) -> dict:
 
 def _model_size_options() -> dict[str, tuple[str, str]]:
     options = {}
-    for preset, factory in PRESETS.items():
-        config = factory(vocab_size=STUDIO_VOCAB_SIZE)
-        # Count shapes directly so large options never allocate their full FP64 weights in the picker.
-        total, active = parameter_counts(config)
-        label = f"{preset.replace('_', ' ').title()} · {total:,} parameters"
-        detail = f"{active:,} active per token · {config.num_layers} layers"
-        if config.moe is not None:
-            detail += f"\n{config.moe.num_experts_per_tok} of {config.moe.num_experts} routed experts per token"
-            if config.moe.num_shared_experts:
-                detail += f" + {config.moe.num_shared_experts} shared"
-        options[label] = (preset, detail)
+    for preset in PRESETS:
+        label = preset.replace("_", " ").title()
+        options[label] = (preset, "")
     options["Custom · configure model"] = ("custom", "Set model width, layers, and expert routing")
     return options
 
@@ -122,6 +114,7 @@ class TrainingWindow:
         default_size = next(label for label, (preset, _) in self.model_sizes.items() if preset == default_preset)
         self.model_size = tk.StringVar(value=default_size)
         self.precision = tk.StringVar(value=TrainingSettings().precision)
+        self.tokenizer = tk.StringVar(value=TrainingSettings().tokenizer)
         self.model_detail = tk.StringVar()
         self.steps = tk.StringVar(value="60")
         self.validation_interval = tk.StringVar()
@@ -164,6 +157,7 @@ class TrainingWindow:
             "source": {"sample", "custom", "file"},
             "model_size": set(self.model_sizes),
             "precision": set(PRECISIONS),
+            "tokenizer": set(TOKENIZERS),
             "qa_dataset": set(QA_DATASETS),
             "qa_mode": {"checkpoint", "predictions"},
         }
@@ -171,6 +165,7 @@ class TrainingWindow:
             "source": self.source,
             "model_size": self.model_size,
             "precision": self.precision,
+            "tokenizer": self.tokenizer,
             "steps": self.steps,
             "validation_interval": self.validation_interval,
             "context": self.context,
@@ -193,6 +188,9 @@ class TrainingWindow:
         }
         for name, variable in variables.items():
             value = preferences.get(name)
+            if name == "model_size" and isinstance(value, str) and value.endswith(" parameters"):
+                # Older preferences stored the parameter count in the preset label.
+                value = value.partition(" · ")[0]
             if isinstance(value, str) and (name not in valid_values or value in valid_values[name]):
                 variable.set(value)
         sources = preferences.get("input_sources")
@@ -217,7 +215,7 @@ class TrainingWindow:
     def _bind_preference_saving(self) -> None:
         """Save edits as they happen, including text pasted into the training editor."""
         for variable in (
-            self.source, self.model_size, self.precision, self.steps, self.context, self.batch, self.rate, self.seed,
+            self.source, self.model_size, self.precision, self.tokenizer, self.steps, self.context, self.batch, self.rate, self.seed,
             self.validation_interval,
             self.custom_hidden_dim, self.custom_layers, self.custom_experts,
             self.custom_experts_per_tok, self.prompt,
@@ -248,6 +246,7 @@ class TrainingWindow:
             "training_text": self.data_text.get("1.0", "end-1c"),
             "model_size": self.model_size.get(),
             "precision": self.precision.get(),
+            "tokenizer": self.tokenizer.get(),
             "steps": self.steps.get(),
             "validation_interval": self.validation_interval.get(),
             "context": self.context.get(),
@@ -463,6 +462,9 @@ class TrainingWindow:
         ttk.Label(left, text="Precision", style="FieldLabel.TLabel").pack(anchor="w", pady=(0, 6))
         self._input(left, self.precision, choices=PRECISIONS).pack(fill="x", pady=(0, 8))
         self.precision.trace_add("write", self._model_size_changed)
+        ttk.Label(left, text="Text encoding (byte or ITA2)", style="FieldLabel.TLabel").pack(anchor="w", pady=(0, 6))
+        self._input(left, self.tokenizer, choices=TOKENIZERS).pack(fill="x", pady=(0, 8))
+        self.tokenizer.trace_add("write", self._model_size_changed)
 
         self.custom_frame = ttk.Frame(left, style="Layer.TFrame")
         self._custom_field(self.custom_frame, "Model width", self.custom_hidden_dim, ("64", "128", "256"), 0)
@@ -1183,25 +1185,32 @@ class TrainingWindow:
 
     def _model_size_changed(self, *_: str) -> None:
         preset, detail = self.model_sizes[self.model_size.get()]
-        total = 0
+        vocab_size = create_tokenizer(self.tokenizer.get()).vocab_size
+        config = None
         if preset == "custom":
             self.custom_frame.pack(fill="x", pady=(8, 4))
             try:
                 config = custom_model_config(
                     hidden_dim=int(self.custom_hidden_dim.get()), layers=int(self.custom_layers.get()),
                     experts=int(self.custom_experts.get()),
-                    experts_per_tok=int(self.custom_experts_per_tok.get()),
+                    experts_per_tok=int(self.custom_experts_per_tok.get()), vocab_size=vocab_size,
                 )
-                total, active = parameter_counts(config)
-                detail = (f"{total:,} parameters · {active:,} active per token · {config.num_layers} layers\n"
-                          f"{config.moe.num_experts_per_tok} of {config.moe.num_experts} routed experts + 1 shared")
             except (ValueError, TypeError):
                 detail = "Experts per token cannot exceed routed experts"
         else:
             self.custom_frame.pack_forget()
-            total, _ = parameter_counts(PRESETS[preset](vocab_size=STUDIO_VOCAB_SIZE))
-        if total:
+            config = PRESETS[preset](vocab_size=vocab_size)
+        if config is not None:
+            # Count shapes directly so the picker can show estimates without allocating a model.
+            total, active = parameter_counts(config)
+            detail = f"{total:,} parameters · {active:,} active per token · {config.num_layers} layers"
+            if config.moe is not None:
+                detail += f"\n{config.moe.num_experts_per_tok} of {config.moe.num_experts} routed experts per token"
+                if config.moe.num_shared_experts:
+                    detail += f" + {config.moe.num_shared_experts} shared"
             detail += f"\n{hardware_guidance(total, self.precision.get())}"
+        if self.tokenizer.get() == "ita2":
+            detail += "\nITA2 uses uppercase and replaces unsupported characters with �."
         self.model_detail.set(detail)
 
     def _source_changed(self) -> None:
@@ -1225,7 +1234,7 @@ class TrainingWindow:
         return TrainingSettings(
             source=mode, text=self.data_text.get("1.0", "end-1c") if mode == "custom" else "",
             input_paths=tuple(self.input_sources) if mode == "file" else (),
-            preset=preset, precision=self.precision.get(), steps=int(self.steps.get()), context=int(self.context.get()),
+            preset=preset, precision=self.precision.get(), tokenizer=self.tokenizer.get(), steps=int(self.steps.get()), context=int(self.context.get()),
             validation_interval=int(validation_interval) if validation_interval else None,
             batch_size=int(self.batch.get()), learning_rate=float(self.rate.get()), seed=int(self.seed.get()),
             custom_hidden_dim=int(self.custom_hidden_dim.get()), custom_layers=int(self.custom_layers.get()),

@@ -13,7 +13,7 @@ from typing import Literal
 
 from .model import FP64MoETransformer
 from .speculative import autoregressive_generate
-from .tokenizer import ByteTokenizer
+from .tokenizer import create_tokenizer
 
 Benchmark = Literal["quac", "triviaqa"]
 _CANNOT_ANSWER = "CANNOTANSWER"
@@ -335,15 +335,17 @@ def generate_predictions(
     progress: Callable[[int, int], None] | None = None,
 ) -> tuple[dict[str, Prediction], int]:
     """Run greedy FP64 generation and count prompts with truncated input."""
-    # ByteTokenizer uses one token per UTF-8 byte and adds one BOS token.
+    # ITA2 can add one shift per character. Budget conservatively for both.
     budget = model.config.max_seq_len - max_new_tokens - 1
+    if model.config.tokenizer == "ita2":
+        budget //= 2
     if max_new_tokens < 1 or budget < 1:
         raise ValueError("max-answer-tokens must be positive and leave room for the prompt")
     if evidence_dir is not None:
         evidence_dir = evidence_dir.resolve()
         if not evidence_dir.is_dir():
             raise ValueError(f"TriviaQA evidence directory does not exist: {evidence_dir}")
-    tokenizer = ByteTokenizer(model.config.vocab_size)
+    tokenizer = create_tokenizer(model.config.tokenizer, model.config.vocab_size)
     predictions = {}
     truncated_prompts = 0
     previous_dialogue = None
@@ -355,13 +357,14 @@ def generate_predictions(
             previous_dialogue = question.dialogue
         prompt, truncated = _build_prompt(question, history, budget, evidence_dir)
         truncated_prompts += truncated
+        prompt_ids = tokenizer.encode(prompt)
         tokens, _ = autoregressive_generate(
-            model, tokenizer.encode(prompt),
+            model, prompt_ids,
             max_new_tokens=max_new_tokens, eos_token_id=tokenizer.eos_token_id,
         )
         # Both protocols expect one short answer. Stop at the first nonempty
         # line of the completion to exclude any subsequent generated turns.
-        answer = tokenizer.decode(tokens).strip().partition("\n")[0].strip()
+        answer = tokenizer.decoder(prompt_ids)(tokens).strip().partition("\n")[0].strip()
         predictions[question.id] = Prediction(answer)
         if question.dialogue is not None:
             history.append(f"\n\nQuestion: {question.text}\nAnswer: {answer}")
