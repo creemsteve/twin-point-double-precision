@@ -38,6 +38,10 @@ fp64-moe serve --host 0.0.0.0 --port 8000 --preset tiny
 
 `fp64-moe benchmark` also saves a timestamped JSON report in `checkpoints/` by default. Use `--results-dir` to select a different output folder.
 
+### Google Colab
+
+Upload [`train_and_benchmark.ipynb`](notebooks/train_and_benchmark.ipynb) through **File → Upload notebook** in Google Colab. On a standard CPU runtime, run the cells in order to train a target and draft model, compare decoding latency and throughput across draft depths, and export both checkpoints and a JSON report. Use the forms to change training settings, supply a UTF-8 text file, or benchmark another prompt with the same trained weights.
+
 ## Model Precision
 
 FP64 is the default. The Python API, CLI, and Training Studio also support
