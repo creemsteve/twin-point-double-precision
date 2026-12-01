@@ -1,4 +1,4 @@
-# `fp64-moe`: FP64 Mixture-of-Experts Language Model & Speculative Decoding Server
+# Twin Point Double Precision
 
 A modular foundation for training, analyzing, and serving **FP64 (`float64`) Mixture-of-Experts (MoE)** language models paired with a **lossless speculative decoding server**.
 

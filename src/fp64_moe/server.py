@@ -133,7 +133,7 @@ def create_app(
     metrics = ServerMetrics()
 
     app = FastAPI(
-        title="FP64 MoE Speculative Decoding Server",
+        title="Twin Point Double Precision",
         version="0.1.0",
         description="Lossless FP64 speculative decoding server for Mixture-of-Experts LMs",
     )
@@ -177,7 +177,7 @@ def create_app(
                 {
                     "id": cfg.model_id,
                     "object": "model",
-                    "owned_by": "fp64-moe",
+                    "owned_by": "twin-point-double-precision",
                     "dtype": "float64",
                     "target_params": target.parameter_count(),
                     "draft_params": draft.parameter_count(),

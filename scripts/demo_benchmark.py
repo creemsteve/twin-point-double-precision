@@ -17,7 +17,7 @@ from fp64_moe import (
 
 
 def main() -> None:
-    print("=== FP64 MoE & Speculative Decoding Foundation Demo ===")
+    print("=== Twin Point Double Precision (FP64 MoE & Speculative Decoding) Demo ===")
     print("Backend:", backend_info())
 
     target_cfg = ModelConfig.tiny_target(vocab_size=300, seed=42)

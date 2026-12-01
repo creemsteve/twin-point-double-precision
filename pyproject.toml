@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "fp64-moe"
+name = "twin-point-double-precision"
 version = "0.1.0"
-description = "Foundation for an FP64-focused Mixture-of-Experts Language Model with AVX2/FMA kernels and Speculative Decoding Server"
+description = "Twin Point Double Precision: FP64-focused Mixture-of-Experts Language Model with AVX2/FMA kernels and Speculative Decoding Server"
 readme = "README.md"
 license = {text = "AGPL-3.0-or-later"}
 requires-python = ">=3.11"
@@ -23,6 +23,7 @@ dev = [
 ]
 
 [project.scripts]
+twin-point-double-precision = "fp64_moe.cli:main"
 fp64-moe = "fp64_moe.cli:main"
 
 [tool.setuptools.packages.find]
