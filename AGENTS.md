@@ -57,3 +57,4 @@ twin-point-double-precision serve --host 0.0.0.0 --port 8000 --preset tiny
 5. **Artifact & License Hygiene**:
    - Do not commit compiled `.so` binaries (`src/fp64_moe/_libfp64_kernels.so`), `.npz` checkpoints, or Python caches (`.gitignore` excludes them).
    - Project license is **GNU Affero General Public License v3.0** (`AGPL-3.0`, see `LICENSE`).
+6. **Code Comments**: When editing code, add additional code comments to explain changes, intent, and any non-obvious logic so future maintainers and reviewers can follow the modifications. Prefer clear, concise comments over leaving code undocumented.
