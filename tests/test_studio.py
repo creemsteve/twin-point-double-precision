@@ -344,6 +344,24 @@ def test_train_from_file_beyond_the_paste_limit(tmp_path):
     assert (Path(run["checkpoint"]) / "weights_fp64.npz").is_file()
 
 
+@pytest.mark.parametrize("tokenizer,suffix", [("byte", ".txt"), ("ita2", ".ita2"), ("toki-pona", ".tp4")])
+def test_train_from_a_direct_corpus(tmp_path, tokenizer, suffix):
+    text = tmp_path / "source.txt"
+    text.write_text("mi toki pona. sina toki pona.\n" * 10, encoding="utf-8")
+    corpus = tmp_path / f"corpus{suffix}"
+    studio.export_corpus((text,), corpus, Event(), pdf_cache=tmp_path / "cache",
+                         progress=lambda _: None, tokenizer_name=tokenizer)
+    trainer = studio.TrainingStudio(tmp_path / "checkpoints")
+    trainer.start(studio.TrainingSettings(source="corpus", file_path=corpus, tokenizer=tokenizer,
+                                         input_paths=(tmp_path / "missing-input.txt",), steps=1, context=8))
+    trainer.worker.join(timeout=10)
+    run = trainer.snapshot()
+
+    assert run["status"] == "complete", run["error"]
+    assert run["settings"]["dataset_bytes"] == corpus.stat().st_size
+    assert run["history"][0]["validation"] is not None
+
+
 def test_train_from_multiple_files_and_folders(tmp_path):
     notes = tmp_path / "notes"
     nested = notes / "nested"

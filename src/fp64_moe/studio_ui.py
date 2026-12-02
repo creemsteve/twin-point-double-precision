@@ -18,11 +18,11 @@ from tkinter import filedialog, font, messagebox, ttk
 
 from .config import PRECISIONS
 from .tokenizer import TOKENIZERS, create_tokenizer
-from .input_formats import INPUT_SUFFIXES, ITA2_SUFFIX
-from .toki_pona import TOKI_PONA_SUFFIX
+from .input_formats import INPUT_SUFFIXES
 from .qa_benchmark import evaluate_benchmark
 from .benchmark_results import save_benchmark_result
 from .studio import (
+    CORPUS_FORMATS,
     PRESETS,
     SAMPLE_TEXT,
     TOKI_PONA_SAMPLE,
@@ -111,6 +111,7 @@ class TrainingWindow:
         self.checkpoint_dir = tk.StringVar(value=str(self.trainer.output_dir))
         self.settings_dir_var = tk.StringVar(value=str(self.settings_dir))
         self.source = tk.StringVar(value="sample")
+        self.corpus_path = tk.StringVar()
         self.model_sizes = _model_size_options()
         default_preset = TrainingSettings().preset
         default_size = next(label for label, (preset, _) in self.model_sizes.items() if preset == default_preset)
@@ -156,7 +157,7 @@ class TrainingWindow:
         preferences = self._preferences
         # Keep stale or manually edited preference files from selecting invalid UI states.
         valid_values = {
-            "source": {"sample", "custom", "file"},
+            "source": {"sample", "custom", "file", "corpus"},
             "model_size": set(self.model_sizes),
             "precision": set(PRECISIONS),
             "tokenizer": set(TOKENIZERS),
@@ -165,6 +166,7 @@ class TrainingWindow:
         }
         variables = {
             "source": self.source,
+            "corpus_path": self.corpus_path,
             "model_size": self.model_size,
             "precision": self.precision,
             "tokenizer": self.tokenizer,
@@ -217,7 +219,8 @@ class TrainingWindow:
     def _bind_preference_saving(self) -> None:
         """Save edits as they happen, including text pasted into the training editor."""
         for variable in (
-            self.source, self.model_size, self.precision, self.tokenizer, self.steps, self.context, self.batch, self.rate, self.seed,
+            self.source, self.corpus_path, self.model_size, self.precision, self.tokenizer,
+            self.steps, self.context, self.batch, self.rate, self.seed,
             self.validation_interval,
             self.custom_hidden_dim, self.custom_layers, self.custom_experts,
             self.custom_experts_per_tok, self.prompt,
@@ -245,6 +248,7 @@ class TrainingWindow:
         preferences = {
             "checkpoint_dir": str(self.trainer.output_dir),
             "source": self.source.get(),
+            "corpus_path": self.corpus_path.get(),
             "training_text": self.data_text.get("1.0", "end-1c"),
             "model_size": self.model_size.get(),
             "precision": self.precision.get(),
@@ -436,10 +440,20 @@ class TrainingWindow:
         ttk.Label(left, text="Training data", style="LayerHeading.TLabel").pack(anchor="w")
         source_row = ttk.Frame(left, style="Layer.TFrame")
         source_row.pack(fill="x", pady=(8, 8))
-        for label, value in (("Sample text", "sample"), ("Paste text", "custom"), ("Input Data", "file")):
-            ttk.Radiobutton(source_row, text=label, variable=self.source, value=value,
-                            command=self._source_changed).pack(side="left", padx=(0, 12))
-        # Keep both source controls in one container so changing source preserves section order.
+        source_options = (("Sample text", "sample"), ("Paste text", "custom"), ("Input Data", "file"),
+                          ("Direct corpus", "corpus"))
+        source_buttons = [ttk.Radiobutton(source_row, text=label, variable=self.source, value=value,
+                                          command=self._source_changed) for label, value in source_options]
+
+        def layout_source_buttons(event: tk.Event) -> None:
+            # Wrap the choices on narrow windows so the last label stays visible.
+            columns = 4 if event.width >= sum(button.winfo_reqwidth() + 6 for button in source_buttons) else 2
+            for index, button in enumerate(source_buttons):
+                row, column = divmod(index, columns)
+                button.grid(row=row, column=column, sticky="w", padx=(0, 6))
+
+        source_row.bind("<Configure>", layout_source_buttons)
+        # Keep source controls in one container so changing source preserves section order.
         source_input = ttk.Frame(left, style="Layer.TFrame")
         source_input.pack(fill="x")
         self.data_editor, self.data_text = self._text_area(source_input, height=6)
@@ -448,6 +462,12 @@ class TrainingWindow:
         ttk.Label(self.input_row, textvariable=self.input_count, style="Layer.TLabel").pack(side="left")
         ttk.Button(self.input_row, text="Manage inputs…", style="Tertiary.TButton",
                    command=lambda: self.tabs.select(self.input_tab)).pack(side="left", padx=(8, 0))
+        self.direct_corpus_row = ttk.Frame(source_input, style="Layer.TFrame")
+        ttk.Button(self.direct_corpus_row, text="Choose corpus…", style="Tertiary.TButton",
+                   command=self._choose_direct_corpus).pack(side="left")
+        ttk.Entry(self.direct_corpus_row, textvariable=self.corpus_path, state="readonly", width=1).pack(
+            side="left", fill="x", expand=True, padx=(8, 0)
+        )
 
         ttk.Separator(left).pack(fill="x", pady=16)
         ttk.Label(left, text="Model settings", style="LayerHeading.TLabel").pack(anchor="w", pady=(0, 12))
@@ -673,10 +693,7 @@ class TrainingWindow:
         if not paths or self.corpus_cancel is not None:
             return
         tokenizer_name = self.tokenizer.get()
-        suffix, label = {
-            "ita2": (ITA2_SUFFIX, "Binary ITA2"),
-            "toki-pona": (TOKI_PONA_SUFFIX, "Packed Toki Pona"),
-        }.get(tokenizer_name, (".txt", "UTF-8 text"))
+        suffix, label = CORPUS_FORMATS[tokenizer_name]
         filetypes = ((label, f"*{suffix}"),)
         if append:
             destination = filedialog.askopenfilename(parent=self.root, title="Choose a training corpus to append to",
@@ -1249,11 +1266,13 @@ class TrainingWindow:
 
     def _source_changed(self) -> None:
         mode = self.source.get()
-        if mode == "file":
+        self.input_row.pack_forget()
+        self.direct_corpus_row.pack_forget()
+        if mode in {"file", "corpus"}:
             self.data_editor.pack_forget()
-            self.input_row.pack(fill="x")
+            row = self.input_row if mode == "file" else self.direct_corpus_row
+            row.pack(fill="x")
         else:
-            self.input_row.pack_forget()
             self.data_editor.pack(fill="x")
             if mode == "sample":
                 self.data_text.delete("1.0", "end")
@@ -1262,12 +1281,32 @@ class TrainingWindow:
             elif self.data_text.get("1.0", "end-1c").strip() in (SAMPLE_TEXT.strip(), TOKI_PONA_SAMPLE.strip()):
                 self.data_text.delete("1.0", "end")
 
+    def _choose_direct_corpus(self) -> None:
+        current = self.corpus_path.get()
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Choose a training corpus",
+            initialdir=str(Path(current).parent) if current else None,
+            filetypes=tuple((label, f"*{suffix}") for suffix, label in CORPUS_FORMATS.values()),
+        )
+        if not path:
+            return
+        suffix = Path(path).resolve().suffix.lower()
+        for tokenizer, (corpus_suffix, _) in CORPUS_FORMATS.items():
+            if suffix == corpus_suffix:
+                # Match the encoding to the selected export format before training.
+                self.tokenizer.set(tokenizer)
+                self.corpus_path.set(path)
+                return
+        messagebox.showerror("Unsupported corpus", "Choose a .txt, .ita2, or .tp4 corpus.", parent=self.root)
+
     def _settings(self) -> TrainingSettings:
         mode = self.source.get()
         preset, _ = self.model_sizes[self.model_size.get()]
         validation_interval = self.validation_interval.get().strip()
+        corpus_path = self.corpus_path.get() if mode == "corpus" else ""
         return TrainingSettings(
             source=mode, text=self.data_text.get("1.0", "end-1c") if mode == "custom" else "",
+            file_path=Path(corpus_path) if corpus_path else None,
             input_paths=tuple(self.input_sources) if mode == "file" else (),
             preset=preset, precision=self.precision.get(), tokenizer=self.tokenizer.get(), steps=int(self.steps.get()), context=int(self.context.get()),
             validation_interval=int(validation_interval) if validation_interval else None,

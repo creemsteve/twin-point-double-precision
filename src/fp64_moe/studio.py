@@ -46,6 +46,11 @@ from .train import FP64AdamW, train_step
 
 MAX_DATA_BYTES = 2 * 1024 * 1024
 DATA_CHUNK_BYTES = 1024 * 1024
+CORPUS_FORMATS: dict[TokenizerName, tuple[str, str]] = {
+    "byte": (".txt", "UTF-8 text"),
+    "ita2": (ITA2_SUFFIX, "Binary ITA2"),
+    "toki-pona": (TOKI_PONA_SUFFIX, "Packed Toki Pona"),
+}
 ACTIVE = frozenset({"preparing", "training", "stopping", "saving"})
 LOGGER = logging.getLogger(__name__)
 
@@ -175,7 +180,7 @@ def custom_model_config(*, hidden_dim: int = 128, layers: int = 4, experts: int 
 
 
 class TrainingSettings(BaseModel):
-    source: Literal["sample", "custom", "file"] = "sample"
+    source: Literal["sample", "custom", "file", "corpus"] = "sample"
     text: str = Field(default="", max_length=MAX_DATA_BYTES)
     file_path: Path | None = None
     input_paths: tuple[Path, ...] = ()
@@ -835,6 +840,17 @@ class TrainingStudio:
             dataset = legacy + settings.input_paths
             if not dataset:
                 raise ValueError("Add training files or folders in Input Data before training.")
+        elif settings.source == "corpus":
+            if settings.file_path is None:
+                raise ValueError("Choose a corpus file before training.")
+            path = settings.file_path.expanduser().resolve()
+            suffix, label = CORPUS_FORMATS[settings.tokenizer]
+            if path.suffix.lower() != suffix:
+                raise ValueError(f"Choose a {label} ({suffix}) corpus for the selected text encoding.")
+            if not path.is_file():
+                raise ValueError(f"Choose an existing corpus file. Cannot use {path}.")
+            # Pass only the chosen corpus to the existing disk-backed training reader.
+            dataset = (path,)
         else:
             if settings.source == "sample":
                 source_text = TOKI_PONA_SAMPLE if settings.tokenizer == "toki-pona" else SAMPLE_TEXT
