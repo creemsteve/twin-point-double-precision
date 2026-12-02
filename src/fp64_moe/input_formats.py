@@ -11,6 +11,7 @@ import posixpath
 import re
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
@@ -24,6 +25,77 @@ from zipfile import ZipFile
 from .input_conversion import CONVERTER_SUFFIXES, converted_input, ocr_pdf
 from .toki_pona import TOKI_PONA_SUFFIX
 
+# Bound decompressed payloads and ODF expansions to prevent zip bombs and spreadsheet OOM.
+_MAX_ARCHIVE_ENTRY_BYTES = 64 * 1024 * 1024
+_MAX_ARCHIVE_TOTAL_BYTES = 256 * 1024 * 1024
+_MAX_COMPRESSED_STREAM_BYTES = 256 * 1024 * 1024
+_MAX_ODF_REPEATS = 1024
+_MAX_ODF_DEPTH = 128
+_MAX_ODF_CELLS = 2 * 1024 * 1024
+_MAX_ODF_BYTES = 64 * 1024 * 1024
+_MBOX_FROM_ESCAPE = re.compile(rb">+From ")
+
+
+class _BoundedStream:
+    """Read-only wrapper that aborts decompression once max_bytes is exceeded."""
+
+    def __init__(self, stream: BinaryIO, max_bytes: int, label: str) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._remaining = max_bytes
+        self._label = label
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if size is None or size < 0:
+            chunks = []
+            while chunk := self._stream.read(min(1024 * 1024, self._remaining + 1)):
+                self.bytes_read += len(chunk)
+                self._remaining -= len(chunk)
+                if self._remaining < 0:
+                    raise ValueError(f"{self._label} exceeds the {self._max_bytes} byte decompression limit.")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        chunk = self._stream.read(min(size, self._remaining + 1))
+        self.bytes_read += len(chunk)
+        self._remaining -= len(chunk)
+        if self._remaining < 0:
+            raise ValueError(f"{self._label} exceeds the {self._max_bytes} byte decompression limit.")
+        return chunk
+
+
+def _read_zip_member(archive: ZipFile, name: str, max_entry_bytes: int, remaining_total: int) -> bytes:
+    # Enforce both per-entry and cumulative archive limits without trusting ZipInfo headers.
+    limit = max(0, min(max_entry_bytes, remaining_total))
+    with archive.open(name) as member:
+        return _BoundedStream(member, limit, f"Archive entry {name}").read()
+
+
+def _verify_zip_bounds(source: BinaryIO, cancel: Event | None = None) -> None:
+    """Verify actual decompressed member sizes before passing OOXML streams to third-party parsers."""
+    start = source.tell()
+    remaining = _MAX_ARCHIVE_TOTAL_BYTES
+    try:
+        with ZipFile(source) as archive:
+            for info in archive.infolist():
+                if cancel is not None and cancel.is_set():
+                    return
+                if info.is_dir():
+                    continue
+                limit = max(0, min(_MAX_ARCHIVE_ENTRY_BYTES, remaining))
+                if info.file_size > limit:
+                    raise ValueError(f"Archive entry {info.filename} exceeds the {limit} byte decompression limit.")
+                with archive.open(info) as member:
+                    bounded = _BoundedStream(member, limit, f"Archive entry {info.filename}")
+                    while bounded.read(1024 * 1024):
+                        if cancel is not None and cancel.is_set():
+                            return
+                    remaining -= bounded.bytes_read
+    finally:
+        source.seek(start)
+
 
 class _HTMLText(HTMLParser):
     # Preserve boundaries between blocks without adding spaces inside inline markup.
@@ -33,31 +105,60 @@ class _HTMLText(HTMLParser):
     def __init__(self, skip_tags: frozenset[str]) -> None:
         super().__init__()
         self.parts: list[str] = []
+        self.blocks: list[str] = []
+        self.preformatted = False
         self.hidden: list[str] = []
         self.ignored = self._hidden | skip_tags
 
+    def _flush_block(self) -> None:
+        text = "".join(self.parts)
+        self.parts.clear()
+        if self.preformatted:
+            if text:
+                self.blocks.append(text)
+        else:
+            self.blocks.extend(line.strip() for line in text.split("\n") if line.strip())
+
+    def _unwind_hidden(self, tag: str) -> None:
+        # Pop back to the innermost matching tag so omitted inner end tags do not strand hidden state.
+        for index in range(len(self.hidden) - 1, -1, -1):
+            if self.hidden[index] == tag:
+                del self.hidden[index:]
+                return
+
     def handle_starttag(self, tag: str, attrs) -> None:
+        # HTML5 implicitly closes <head> when <body> begins.
+        if tag == "body" and "head" in self.hidden:
+            self._unwind_hidden("head")
         if tag in self.ignored:
             self.hidden.append(tag)
+        elif not self.hidden and tag == "pre" and not self.preformatted:
+            self._flush_block()
+            self.preformatted = True
         elif not self.hidden and tag in self._blocks:
-            self.parts.append("\n")
+            if not self.preformatted or tag == "br":
+                self.parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if self.hidden and self.hidden[-1] == tag:
-            self.hidden.pop()
-        elif not self.hidden and tag in self._blocks:
+        if tag in self.hidden:
+            self._unwind_hidden(tag)
+        elif not self.hidden and tag == "pre" and self.preformatted:
+            self._flush_block()
+            self.preformatted = False
+        elif not self.hidden and not self.preformatted and tag in self._blocks:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
         if not self.hidden:
-            self.parts.append(re.sub(r"\s+", " ", data))
+            self.parts.append(data if self.preformatted else re.sub(r"\s+", " ", data))
 
 
 def _html_text(markup: str, *, skip_tags: frozenset[str] = frozenset()) -> str:
     parser = _HTMLText(skip_tags)
     parser.feed(markup)
     parser.close()
-    return "\n".join(line.strip() for line in "".join(parser.parts).split("\n") if line.strip())
+    parser._flush_block()
+    return "\n".join(parser.blocks)
 
 
 def unicode_bom(data: bytes) -> str | None:
@@ -69,28 +170,48 @@ def unicode_bom(data: bytes) -> str | None:
 
 
 def _markup_text(markup: bytes, *, skip_tags: frozenset[str] = frozenset()) -> str:
-    declaration = re.search(
-        rb"""(?:<meta\b[^>]*?charset|<\?xml\b[^>]*?encoding)\s*=\s*['"]?([a-zA-Z0-9_-]+)""",
-        markup[:4096], re.I,
-    )
-    encoding = unicode_bom(markup) or (declaration[1].decode("ascii") if declaration else "utf-8-sig")
-    return _html_text(markup.decode(encoding), skip_tags=skip_tags)
+    # A BOM overrides any <meta charset> or <?xml encoding> declaration; UTF-8 BOM must strip via utf-8-sig.
+    encoding = unicode_bom(markup)
+    if encoding is None and markup.startswith(codecs.BOM_UTF8):
+        encoding = "utf-8-sig"
+    if encoding is None:
+        declaration = re.search(
+            rb"""(?:<meta\b[^>]*?charset|<\?xml\b[^>]*?encoding)\s*=\s*['"]?([a-zA-Z0-9_-]+)""",
+            markup[:4096], re.I,
+        )
+        encoding = "utf-8-sig"
+        if declaration:
+            candidate = declaration[1].decode("ascii", errors="ignore")
+            try:
+                codecs.lookup(candidate)
+                encoding = candidate
+            except LookupError:
+                pass
+    return _html_text(markup.decode(encoding, errors="replace"), skip_tags=skip_tags)
 
 
 def _html(source: BinaryIO) -> Iterator[str]:
-    yield _markup_text(source.read())
+    yield _markup_text(_BoundedStream(source, _MAX_ARCHIVE_ENTRY_BYTES, "HTML document").read())
 
 
 def _epub(source: BinaryIO) -> Iterator[str]:
     from defusedxml.ElementTree import fromstring
 
+    remaining = _MAX_ARCHIVE_TOTAL_BYTES
     with ZipFile(source) as book:
-        container = fromstring(book.read("META-INF/container.xml"))
+        container_bytes = _read_zip_member(book, "META-INF/container.xml", _MAX_ARCHIVE_ENTRY_BYTES, remaining)
+        remaining -= len(container_bytes)
+        container = fromstring(container_bytes)
         rootfile = container.find(".//{*}rootfile")
         if rootfile is None:
             raise ValueError("The EPUB has no package document.")
-        package_path = rootfile.attrib["full-path"]
-        package = fromstring(book.read(package_path))
+        raw_package = rootfile.attrib["full-path"]
+        package_path = posixpath.normpath(raw_package)
+        if raw_package.startswith("/") or package_path in {"", ".", ".."} or package_path.startswith(("/", "../")):
+            raise ValueError("The EPUB refers to a package outside the book.")
+        package_bytes = _read_zip_member(book, package_path, _MAX_ARCHIVE_ENTRY_BYTES, remaining)
+        remaining -= len(package_bytes)
+        package = fromstring(package_bytes)
         items = {item.attrib["id"]: item for item in package.findall("./{*}manifest/{*}item")}
 
         # The spine defines reading order independently of filenames or ZIP member order.
@@ -102,9 +223,11 @@ def _epub(source: BinaryIO) -> Iterator[str]:
                 continue
             url = urlsplit(item.attrib["href"])
             path = posixpath.normpath(posixpath.join(posixpath.dirname(package_path), unquote(url.path)))
-            if url.scheme or url.netloc or path.startswith(("/", "../")):
+            if url.scheme or url.netloc or path in {"", ".", ".."} or path.startswith(("/", "../")):
                 raise ValueError("The EPUB refers to a chapter outside the book.")
-            yield _markup_text(book.read(path))
+            chapter_bytes = _read_zip_member(book, path, _MAX_ARCHIVE_ENTRY_BYTES, remaining)
+            remaining -= len(chapter_bytes)
+            yield _markup_text(chapter_bytes)
 
 
 def _zim(path: Path, cancel: Event) -> Iterator[str]:
@@ -124,7 +247,12 @@ def _zim(path: Path, cancel: Event) -> Iterator[str]:
         item = entry.get_item()
         if item.mimetype.partition(";")[0].strip().lower() not in {"text/html", "application/xhtml+xml"}:
             continue
-        text = _markup_text(bytes(item.content), skip_tags=skip_tags)
+        if getattr(item, "size", 0) > _MAX_ARCHIVE_ENTRY_BYTES:
+            raise ValueError(f"ZIM entry exceeds the {_MAX_ARCHIVE_ENTRY_BYTES} byte limit.")
+        raw = bytes(item.content)
+        if len(raw) > _MAX_ARCHIVE_ENTRY_BYTES:
+            raise ValueError(f"ZIM entry exceeds the {_MAX_ARCHIVE_ENTRY_BYTES} byte limit.")
+        text = _markup_text(raw, skip_tags=skip_tags)
         if text:
             # Some archives store the title only in the entry metadata or HTML head.
             title = entry.title.strip()
@@ -166,23 +294,31 @@ def _slide_shapes(shapes) -> Iterator[str]:
             yield from _table_rows(row.cells for row in shape.table.rows)
 
 
-def _powerpoint(source: BinaryIO) -> Iterator[str]:
+def _powerpoint(source: BinaryIO, cancel: Event | None = None) -> Iterator[str]:
     from pptx.package import Package
     from pptx.parts.presentation import PresentationPart
 
+    _verify_zip_bounds(source, cancel)
+    if cancel is not None and cancel.is_set():
+        return
     # The public opener excludes some Office variants with the same slide structure.
     part = Package.open(source).main_document_part
     if not isinstance(part, PresentationPart):
         raise ValueError("This file has no PowerPoint presentation.")
     for slide in part.presentation.slides:
+        if cancel is not None and cancel.is_set():
+            return
         yield from _slide_shapes(slide.shapes)
 
 
-def _word(source: BinaryIO) -> Iterator[str]:
+def _word(source: BinaryIO, cancel: Event | None = None) -> Iterator[str]:
     from docx.package import Package
     from docx.parts.document import DocumentPart
     from docx.text.paragraph import Paragraph
 
+    _verify_zip_bounds(source, cancel)
+    if cancel is not None and cancel.is_set():
+        return
     package = Package.open(source)
     part = package.main_document_part
     if not isinstance(part, DocumentPart):
@@ -195,21 +331,30 @@ def _word(source: BinaryIO) -> Iterator[str]:
             raise ValueError("This file has no Word document.")
         part = DocumentPart.load(part.partname, part.content_type, part.blob, package)
     for block in part.document.iter_inner_content():
+        if cancel is not None and cancel.is_set():
+            return
         if isinstance(block, Paragraph):
             yield block.text
         else:
             yield from _table_rows(row.cells for row in block.rows)
 
 
-def _excel(source: BinaryIO) -> Iterator[str]:
+def _excel(source: BinaryIO, cancel: Event | None = None) -> Iterator[str]:
     from openpyxl import load_workbook
 
+    _verify_zip_bounds(source, cancel)
+    if cancel is not None and cancel.is_set():
+        return
     workbook = load_workbook(source, read_only=True, data_only=True, keep_links=False)
     try:
         for sheet in workbook.worksheets:
+            if cancel is not None and cancel.is_set():
+                return
             # Some producers write incorrect used-range metadata. Stream the actual rows.
             sheet.reset_dimensions()
             for row in sheet.values:
+                if cancel is not None and cancel.is_set():
+                    return
                 yield "\t".join("" if cell is None else str(cell) for cell in row).rstrip("\t")
     finally:
         workbook.close()
@@ -221,56 +366,113 @@ _ODF_TABLE = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
 _ODF_PARAGRAPHS = frozenset({_ODF_TEXT + "p", _ODF_TEXT + "h"})
 
 
-def _odf_inline(node) -> str:
+def _odf_repeat_count(raw: str | None) -> int:
+    if raw is None:
+        return 1
+    return min(max(0, int(raw)), _MAX_ODF_REPEATS)
+
+
+def _odf_inline(node, *, depth: int = 0, budget: list[int] | None = None) -> str:
+    if depth > _MAX_ODF_DEPTH:
+        raise ValueError("OpenDocument structure exceeds maximum nesting depth.")
+    if budget is None:
+        budget = [_MAX_ODF_REPEATS]
     pieces = [node.text or ""]
     for child in node:
         if child.tag == _ODF_TEXT + "s":
-            pieces.append(" " * int(child.get(_ODF_TEXT + "c", 1)))
+            # Bound repeated space expansion per node and per paragraph.
+            spaces = _odf_repeat_count(child.get(_ODF_TEXT + "c"))
+            if spaces > 1:
+                extra = min(spaces - 1, budget[0])
+                budget[0] -= extra
+                spaces = 1 + extra
+            pieces.append(" " * spaces)
         elif child.tag == _ODF_TEXT + "tab":
             pieces.append("\t")
         elif child.tag == _ODF_TEXT + "line-break":
             pieces.append("\n")
         else:
-            pieces.append(_odf_inline(child))
+            pieces.append(_odf_inline(child, depth=depth + 1, budget=budget))
         pieces.append(child.tail or "")
     return "".join(pieces)
 
 
-def _odf_content(node) -> Iterator[str]:
+@dataclass
+class _ODFBudget:
+    """Document-wide expansion budget blocking multiplicative row x column ODF bombs."""
+
+    remaining_cells: int
+    remaining_bytes: int
+
+    def consume(self, *, cells: int = 0, text_bytes: int = 0) -> None:
+        self.remaining_cells -= cells
+        self.remaining_bytes -= text_bytes
+        if self.remaining_cells < 0 or self.remaining_bytes < 0:
+            raise ValueError("OpenDocument content exceeds the maximum expansion budget.")
+
+
+def _odf_content(node, *, depth: int = 0, budget: _ODFBudget | None = None,
+                 in_cell: bool = False) -> Iterator[str]:
+    if depth > _MAX_ODF_DEPTH:
+        raise ValueError("OpenDocument structure exceeds maximum nesting depth.")
+    if budget is None:
+        budget = _ODFBudget(_MAX_ODF_CELLS, _MAX_ODF_BYTES)
     if node.tag in _ODF_PARAGRAPHS:
-        yield _odf_inline(node)
+        text = _odf_inline(node, depth=depth + 1)
+        # Charge paragraph bytes incrementally even inside cells so huge cell payloads cannot bypass the cap.
+        budget.consume(text_bytes=len(text.encode("utf-8")))
+        yield text
     elif node.tag == _ODF_TABLE + "table-row":
-        cells = []
+        cells: list[str] = []
         empty = 0
+        repeat_budget = _MAX_ODF_REPEATS
         for cell in node:
             if cell.tag not in {_ODF_TABLE + "table-cell", _ODF_TABLE + "covered-table-cell"}:
                 continue
-            value = " ".join(_odf_content(cell)).strip()
+            value = " ".join(_odf_content(cell, depth=depth + 1, budget=budget, in_cell=True)).strip()
             if not value:
                 value = next((cell.attrib[_ODF_OFFICE + key] for key in
                               ("string-value", "value", "date-value", "time-value", "boolean-value")
                               if _ODF_OFFICE + key in cell.attrib), "")
-            repeats = int(cell.get(_ODF_TABLE + "number-columns-repeated", 1))
+            repeats = _odf_repeat_count(cell.get(_ODF_TABLE + "number-columns-repeated"))
             if value:
-                # ODF compresses repeated cells. Skip trailing empties after the last value.
-                cells.extend([""] * empty)
+                # ODF compresses repeated cells; skip trailing empties and bound row repeat expansion.
+                if empty:
+                    extra_empty = min(empty - 1, repeat_budget)
+                    repeat_budget -= extra_empty
+                    count_empty = 1 + extra_empty
+                    budget.consume(cells=count_empty, text_bytes=count_empty)
+                    cells.extend([""] * count_empty)
+                    empty = 0
+                if repeats > 1:
+                    extra = min(repeats - 1, repeat_budget)
+                    repeat_budget -= extra
+                    repeats = 1 + extra
+                value_bytes = len(value.encode("utf-8"))
+                budget.consume(cells=repeats, text_bytes=(repeats - 1) * value_bytes + repeats)
                 cells.extend([value] * repeats)
-                empty = 0
             else:
-                empty += repeats
+                empty = min(empty + repeats, _MAX_ODF_REPEATS)
         if cells:
             row = "\t".join(cells)
-            for _ in range(int(node.get(_ODF_TABLE + "number-rows-repeated", 1))):
+            row_repeats = _odf_repeat_count(node.get(_ODF_TABLE + "number-rows-repeated"))
+            if row_repeats > 1:
+                extra_rows = row_repeats - 1
+                budget.consume(cells=extra_rows * len(cells), text_bytes=extra_rows * len(row.encode("utf-8")))
+            for _ in range(row_repeats):
                 yield row
     elif node.tag != _ODF_OFFICE + "annotation":
         for child in node:
-            yield from _odf_content(child)
+            yield from _odf_content(child, depth=depth + 1, budget=budget, in_cell=in_cell)
 
 
 def _odf_flat(source: BinaryIO) -> Iterator[str]:
     from defusedxml.ElementTree import parse
 
-    body = parse(source).getroot().find(_ODF_OFFICE + "body")
+    bounded = source if isinstance(source, _BoundedStream) else _BoundedStream(
+        source, _MAX_ARCHIVE_ENTRY_BYTES, "OpenDocument file"
+    )
+    body = parse(bounded).getroot().find(_ODF_OFFICE + "body")
     if body is None:
         raise ValueError("This file has no OpenDocument body.")
     yield from _odf_content(body)
@@ -278,24 +480,32 @@ def _odf_flat(source: BinaryIO) -> Iterator[str]:
 
 def _odf(source: BinaryIO) -> Iterator[str]:
     with ZipFile(source) as archive, archive.open("content.xml") as contents:
-        yield from _odf_flat(contents)
+        yield from _odf_flat(_BoundedStream(contents, _MAX_ARCHIVE_ENTRY_BYTES, "ODF content.xml"))
 
 
 def _fictionbook(source: BinaryIO) -> Iterator[str]:
     from defusedxml.ElementTree import parse
 
-    root = parse(source).getroot()
+    bounded = source if isinstance(source, _BoundedStream) else _BoundedStream(
+        source, _MAX_ARCHIVE_ENTRY_BYTES, "FictionBook document"
+    )
+    root = parse(bounded).getroot()
     for body in root.findall("./{*}body"):
         for element in body.iterfind(".//{*}p"):
             yield "".join(element.itertext())
 
 
 def _fictionbook_zip(source: BinaryIO) -> Iterator[str]:
+    remaining = _MAX_ARCHIVE_TOTAL_BYTES
     with ZipFile(source) as archive:
         for name in sorted(archive.namelist()):
             if name.lower().endswith(".fb2"):
                 with archive.open(name) as book:
-                    yield from _fictionbook(book)
+                    bounded = _BoundedStream(
+                        book, max(0, min(_MAX_ARCHIVE_ENTRY_BYTES, remaining)), f"FB2 entry {name}",
+                    )
+                    yield from _fictionbook(bounded)
+                    remaining -= bounded.bytes_read
 
 
 def _message_text(message) -> Iterator[str]:
@@ -303,7 +513,18 @@ def _message_text(message) -> Iterator[str]:
         yield str(message["subject"])
     body = message.get_body(preferencelist=("plain", "html"))
     if body is not None:
-        content = body.get_content()
+        try:
+            content = body.get_content()
+        except (LookupError, UnicodeDecodeError):
+            # Fall back to lossy UTF-8 decoding so one malformed message does not abort an mbox.
+            payload = body.get_payload(decode=True)
+            if isinstance(payload, bytes):
+                if body.get_content_type() == "text/html":
+                    yield _markup_text(payload)
+                    return
+                content = payload.decode("utf-8", errors="replace")
+            else:
+                content = str(payload or "")
         yield _html_text(content) if body.get_content_type() == "text/html" else content
 
 
@@ -315,30 +536,41 @@ def _mbox(source: BinaryIO) -> Iterator[str]:
     from io import BytesIO
 
     parser = BytesParser(policy=policy.default)
+    total_bytes = 0
     # mbox escapes body lines beginning with "From ". Buffer one message at a time.
     with BytesIO() as message:
         for line in source:
+            total_bytes += len(line)
+            if total_bytes > _MAX_ARCHIVE_TOTAL_BYTES:
+                raise ValueError(f"MBOX archive exceeds the {_MAX_ARCHIVE_TOTAL_BYTES} byte limit.")
             if line.startswith(b"From "):
                 if message.tell():
                     yield from _message_text(parser.parsebytes(message.getvalue()))
                     message.seek(0)
                     message.truncate()
             else:
-                message.write(line[1:] if re.match(rb">+From ", line) else line)
+                if message.tell() + len(line) > _MAX_ARCHIVE_ENTRY_BYTES:
+                    raise ValueError(f"MBOX message exceeds the {_MAX_ARCHIVE_ENTRY_BYTES} byte limit.")
+                # Fast-skip the regex on lines that do not start with ">".
+                message.write(line[1:] if line.startswith(b">") and _MBOX_FROM_ESCAPE.match(line) else line)
         if message.tell():
             yield from _message_text(parser.parsebytes(message.getvalue()))
 
 
 def _notebook(source: BinaryIO) -> Iterator[str]:
-    for cell in json.load(source)["cells"]:
+    bounded = _BoundedStream(source, _MAX_ARCHIVE_ENTRY_BYTES, "Jupyter notebook")
+    for cell in json.load(bounded)["cells"]:
         if cell.get("cell_type") in {"code", "markdown", "raw"}:
-            yield "".join(cell["source"])
+            cell_source = cell["source"]
+            # Avoid character-by-character "".join() when nbformat stores source as a single str.
+            yield cell_source if isinstance(cell_source, str) else "".join(cell_source)
 
 
 def _svg(source: BinaryIO) -> Iterator[str]:
     from defusedxml.ElementTree import parse
 
-    for element in parse(source).getroot().iterfind(".//{*}text"):
+    bounded = _BoundedStream(source, _MAX_ARCHIVE_ENTRY_BYTES, "SVG document")
+    for element in parse(bounded).getroot().iterfind(".//{*}text"):
         yield "".join(element.itertext())
 
 
@@ -418,6 +650,22 @@ def is_supported_input(path: Path) -> bool:
     return path.suffix.lower() in DOCUMENT_SUFFIXES | TEXT_SUFFIXES | BINARY_CORPUS_SUFFIXES or is_compressed_text(path)
 
 
+_CANCELLABLE_EXTRACTORS = {
+    ".docx": _word,
+    ".docm": _word,
+    ".dotx": _word,
+    ".dotm": _word,
+    ".pptx": _powerpoint,
+    ".pptm": _powerpoint,
+    ".ppsx": _powerpoint,
+    ".potx": _powerpoint,
+    ".xlsx": _excel,
+    ".xlsm": _excel,
+    ".xltx": _excel,
+    ".xltm": _excel,
+}
+
+
 def _parts(path: Path, source: BinaryIO, suffix: str, cancel: Event) -> Iterator[str]:
     if suffix == ".pdf":
         yield from _pdf(source, cancel)
@@ -428,11 +676,15 @@ def _parts(path: Path, source: BinaryIO, suffix: str, cancel: Event) -> Iterator
         with closing(converted_input(source, suffix, cancel)) as results:
             for kind, result in results:
                 if kind == ".txt":
-                    yield from TextIOWrapper(result, encoding="utf-8")
+                    yield from TextIOWrapper(result, encoding="utf-8", errors="replace")
+                elif kind in _CANCELLABLE_EXTRACTORS:
+                    yield from _CANCELLABLE_EXTRACTORS[kind](result, cancel)
                 else:
                     yield from _EXTRACTORS[kind](result)
     elif suffix in _COLUMNAR_SUFFIXES:
         yield from _arrow(source, suffix)
+    elif suffix in _CANCELLABLE_EXTRACTORS:
+        yield from _CANCELLABLE_EXTRACTORS[suffix](source, cancel)
     else:
         yield from _EXTRACTORS[suffix](source)
 
@@ -461,7 +713,10 @@ def extract_text(path: Path, source: BinaryIO, output: BinaryIO, cancel: Event) 
             if not is_compressed_text(path):
                 raise ValueError("Use a compressed text filename such as data.csv.gz or data.jsonl.xz.")
             with _COMPRESSION[suffix](source) as compressed:
-                _copy_text(compressed, output, cancel)
+                _copy_text(
+                    _BoundedStream(compressed, _MAX_COMPRESSED_STREAM_BYTES, f"Compressed stream {path.name}"),
+                    output, cancel,
+                )
         elif suffix not in DOCUMENT_SUFFIXES:
             _copy_text(source, output, cancel)
         else:
@@ -470,7 +725,8 @@ def extract_text(path: Path, source: BinaryIO, output: BinaryIO, cancel: Event) 
                     part = next(parts, None)
                     if part is None:
                         break
-                    part = part.strip(" \r\n")
+                    # Preserve indentation at the start of preformatted HTML and code cells.
+                    part = part.strip("\r\n")
                     if part.strip():
                         output.write(part.encode("utf-8") + b"\n")
     except Exception as exc:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
 from typing import Any, Literal, get_args
 
 import numpy as np
@@ -35,8 +36,22 @@ class MoEConfig:
             raise ValueError("num_experts_per_tok must be in [1, num_experts]")
         if self.num_shared_experts < 0:
             raise ValueError("num_shared_experts must be >= 0")
+        if self.expert_hidden_dim <= 0:
+            raise ValueError("expert_hidden_dim must be positive")
         if self.shared_expert_hidden_dim is None:
             self.shared_expert_hidden_dim = self.expert_hidden_dim
+        if self.shared_expert_hidden_dim <= 0:
+            raise ValueError("shared_expert_hidden_dim must be positive")
+        if self.capacity_factor is not None and (
+            not math.isfinite(self.capacity_factor) or self.capacity_factor <= 0.0
+        ):
+            raise ValueError("capacity_factor must be positive and finite")
+        if not math.isfinite(self.router_jitter_noise) or self.router_jitter_noise < 0.0:
+            raise ValueError("router_jitter_noise must be finite and >= 0.0")
+        if not math.isfinite(self.aux_loss_coef) or self.aux_loss_coef < 0.0:
+            raise ValueError("aux_loss_coef must be finite and >= 0.0")
+        if not math.isfinite(self.router_z_loss_coef) or self.router_z_loss_coef < 0.0:
+            raise ValueError("router_z_loss_coef must be finite and >= 0.0")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -75,16 +90,36 @@ class ModelConfig:
             create_tokenizer(self.tokenizer, self.vocab_size)
         if self.precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}, got {self.precision!r}")
-        if self.hidden_dim % self.num_heads != 0:
-            raise ValueError("hidden_dim must be divisible by num_heads")
+        if self.vocab_size <= 0:
+            raise ValueError("vocab_size must be positive")
+        if self.hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive")
+        if self.num_layers <= 0:
+            raise ValueError("num_layers must be positive")
+        if self.num_heads <= 0:
+            raise ValueError("num_heads must be positive")
+        if self.num_kv_heads <= 0:
+            raise ValueError("num_kv_heads must be positive")
+        if self.max_seq_len <= 0:
+            raise ValueError("max_seq_len must be positive")
+        if self.head_dim is None:
+            if self.hidden_dim % self.num_heads != 0:
+                raise ValueError("hidden_dim must be divisible by num_heads")
+            self.head_dim = self.hidden_dim // self.num_heads
         if self.num_heads % self.num_kv_heads != 0:
             raise ValueError("num_heads must be divisible by num_kv_heads")
-        if self.head_dim is None:
-            self.head_dim = self.hidden_dim // self.num_heads
+        if self.head_dim <= 0:
+            raise ValueError("head_dim must be positive")
         if self.head_dim % 2 != 0:
             raise ValueError("head_dim must be even for RoPE")
-        if self.rms_norm_eps <= 0.0:
+        if not math.isfinite(self.rope_theta) or self.rope_theta <= 0.0:
+            raise ValueError("rope_theta must be positive and finite")
+        if not math.isfinite(self.rms_norm_eps) or self.rms_norm_eps <= 0.0:
             raise ValueError("rms_norm_eps must be positive")
+        if self.moe is None and self.dense_intermediate_dim <= 0:
+            raise ValueError("dense_intermediate_dim must be positive when moe is None")
+        if not math.isfinite(self.init_std) or self.init_std < 0.0:
+            raise ValueError("init_std must be finite and >= 0.0")
 
     @property
     def parameter_dtype(self) -> np.dtype:
@@ -217,8 +252,16 @@ class SpeculativeConfig:
             raise ValueError("draft_steps must be >= 1")
         if self.min_draft_steps < 1 or self.min_draft_steps > self.max_draft_steps:
             raise ValueError("invalid min_draft_steps / max_draft_steps")
-        if self.temperature < 0.0:
-            raise ValueError("temperature must be >= 0.0")
+        # Adaptive speculation preserves user-configured draft_steps > max_draft_steps,
+        # so only enforce the lower bound against min_draft_steps.
+        if self.adaptive_draft_steps and self.draft_steps < self.min_draft_steps:
+            raise ValueError(
+                "draft_steps must be >= min_draft_steps when adaptive_draft_steps is True"
+            )
+        if not math.isfinite(self.temperature) or self.temperature < 0.0:
+            raise ValueError("temperature must be finite and >= 0.0")
+        if self.top_k < 0:
+            raise ValueError("top_k must be >= 0")
         if not (0.0 < self.top_p <= 1.0):
             raise ValueError("top_p must be in (0.0, 1.0]")
 
@@ -232,3 +275,17 @@ class ServerConfig:
     model_id: str = "fp64-moe-spec"
     default_max_tokens: int = 128
     default_draft_steps: int = 4
+    max_concurrent_requests: int | None = None
+    inference_timeout_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.default_max_tokens < 1:
+            raise ValueError("default_max_tokens must be >= 1")
+        if self.default_draft_steps < 1:
+            raise ValueError("default_draft_steps must be >= 1")
+        if self.max_concurrent_requests is not None and self.max_concurrent_requests < 1:
+            raise ValueError("max_concurrent_requests must be >= 1")
+        if self.inference_timeout_s is not None and (
+            not math.isfinite(self.inference_timeout_s) or self.inference_timeout_s < 0.0
+        ):
+            raise ValueError("inference_timeout_s must be finite and >= 0.0")

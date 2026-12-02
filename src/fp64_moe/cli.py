@@ -3,14 +3,16 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import json
+import math
 import os
 import sys
+import tempfile
 from pathlib import Path
 from threading import Event
 
 import uvicorn
 
-from .backend import backend_info
+from .backend import BACKEND, backend_info
 from .benchmark_results import save_benchmark_result
 from .config import PRECISIONS, ModelConfig, Precision, ServerConfig, SpeculativeConfig
 from .model import FP64MoETransformer
@@ -20,6 +22,50 @@ from .tokenizer import TOKENIZERS, TokenizerName, TokiPonaTokenizer, create_toke
 from .toki_pona import TOKI_PONA_PROMPT, iter_tp4_codes
 
 
+def _build_model_configs(
+    preset: str = "tiny",
+    precision: Precision | None = None,
+    tokenizer: TokenizerName | None = None,
+) -> tuple[ModelConfig, ModelConfig]:
+    t_cfg = ModelConfig.small_target() if preset == "small" else ModelConfig.tiny_target()
+    if tokenizer is not None and tokenizer != "byte":
+        t_cfg = replace(t_cfg, vocab_size=create_tokenizer(tokenizer).vocab_size, tokenizer=tokenizer)
+    t_cfg = replace(t_cfg, precision=precision or t_cfg.precision)
+
+    d_cfg = (
+        ModelConfig.small_draft(vocab_size=t_cfg.vocab_size)
+        if preset == "small"
+        else ModelConfig.tiny_draft(vocab_size=t_cfg.vocab_size)
+    )
+    d_cfg = replace(d_cfg, precision=precision or t_cfg.precision, tokenizer=t_cfg.tokenizer)
+    return t_cfg, d_cfg
+
+
+def _estimate_parameter_counts(cfg: ModelConfig) -> tuple[int, int]:
+    """Compute total and active parameter counts analytically without allocating weights."""
+    assert cfg.head_dim is not None
+    h = cfg.hidden_dim
+    embed = cfg.vocab_size * h
+    lm_head = 0 if cfg.tie_word_embeddings else embed
+    norms_per_block = 2 * h
+    attn = 2 * h * (cfg.num_heads * cfg.head_dim + cfg.num_kv_heads * cfg.head_dim)
+    if cfg.moe is None:
+        ffn_total = 3 * h * cfg.dense_intermediate_dim
+        ffn_active = ffn_total
+    else:
+        moe = cfg.moe
+        shared_dim = moe.shared_expert_hidden_dim or moe.expert_hidden_dim
+        per_expert = 3 * h * moe.expert_hidden_dim
+        per_shared = 3 * h * shared_dim
+        router = moe.num_experts * h
+        ffn_total = router + moe.num_experts * per_expert + moe.num_shared_experts * per_shared
+        active_experts = min(moe.num_experts, moe.num_experts_per_tok)
+        ffn_active = router + active_experts * per_expert + moe.num_shared_experts * per_shared
+    total = embed + h + lm_head + cfg.num_layers * (norms_per_block + attn + ffn_total)
+    active = embed + h + lm_head + cfg.num_layers * (norms_per_block + attn + ffn_active)
+    return total, active
+
+
 def _load_or_create_models(
     target_ckpt: str | Path | None,
     draft_ckpt: str | Path | None,
@@ -27,17 +73,15 @@ def _load_or_create_models(
     precision: Precision | None = None,
     tokenizer: TokenizerName | None = None,
 ) -> tuple[FP64MoETransformer, FP64MoETransformer]:
+    default_t_cfg, default_d_cfg = _build_model_configs(
+        preset=preset, precision=precision, tokenizer=tokenizer
+    )
     if target_ckpt:
         target = FP64MoETransformer.load_checkpoint(target_ckpt, precision=precision)
         if tokenizer is not None and tokenizer != target.config.tokenizer:
             raise ValueError("The requested tokenizer differs from the target checkpoint")
     else:
-        t_cfg = (
-            ModelConfig.small_target() if preset == "small" else ModelConfig.tiny_target()
-        )
-        if tokenizer is not None and tokenizer != "byte":
-            t_cfg = replace(t_cfg, vocab_size=create_tokenizer(tokenizer).vocab_size, tokenizer=tokenizer)
-        target = FP64MoETransformer(replace(t_cfg, precision=precision or t_cfg.precision))
+        target = FP64MoETransformer(default_t_cfg)
 
     if draft_ckpt:
         draft = FP64MoETransformer.load_checkpoint(draft_ckpt, precision=precision)
@@ -47,8 +91,16 @@ def _load_or_create_models(
             if preset == "small"
             else ModelConfig.tiny_draft(vocab_size=target.config.vocab_size)
         )
-        draft = FP64MoETransformer(replace(d_cfg, precision=precision or target.config.precision,
-                                           tokenizer=target.config.tokenizer))
+        if target_ckpt is None:
+            d_cfg = default_d_cfg
+        else:
+            d_cfg = replace(
+                d_cfg,
+                precision=precision or target.config.precision,
+                tokenizer=target.config.tokenizer,
+                max_seq_len=target.config.max_seq_len,
+            )
+        draft = FP64MoETransformer(d_cfg)
     return target, draft
 
 
@@ -109,6 +161,13 @@ def main() -> None:
     p_unpack = sub.add_parser("unpack-tp4", help="Decode a .tp4 corpus to standard output")
     p_unpack.add_argument("input", type=Path)
 
+    for command in (p_info, p_bench, p_eval, p_serve):
+        command.add_argument(
+            "--cuda-devices",
+            default=None,
+            help="Comma-separated CUDA device indices or 'all' for multi-GPU cuBLAS acceleration.",
+        )
+
     for command in (p_info, p_init, p_bench, p_serve):
         command.add_argument("--tokenizer", choices=TOKENIZERS,
                              help="Text encoding for new models. Defaults to byte or the checkpoint tokenizer.")
@@ -119,71 +178,95 @@ def main() -> None:
         )
 
     args = parser.parse_args()
+    if getattr(args, "cuda_devices", None) is not None:
+        os.environ["FP64_MOE_CUDA_DEVICES"] = args.cuda_devices
+        BACKEND.reload()
 
     if args.command == "info":
-        target, draft = _load_or_create_models(None, None, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer)
+        t_cfg, d_cfg = _build_model_configs(
+            preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
+        )
+        target_params, target_active_params = _estimate_parameter_counts(t_cfg)
+        draft_params, _ = _estimate_parameter_counts(d_cfg)
         print(
             json.dumps(
                 {
                     "backend": backend_info(),
-                    "precision": target.config.precision,
-                    "tokenizer": target.config.tokenizer,
-                    "parameter_dtype": target.config.parameter_storage,
-                    "compute_dtype": target.config.compute_dtype.name,
-                    "target_params": target.parameter_count(),
-                    "target_active_params": target.active_parameter_count(),
-                    "draft_params": draft.parameter_count(),
+                    "precision": t_cfg.precision,
+                    "tokenizer": t_cfg.tokenizer,
+                    "parameter_dtype": t_cfg.parameter_storage,
+                    "compute_dtype": t_cfg.compute_dtype.name,
+                    "target_params": target_params,
+                    "target_active_params": target_active_params,
+                    "draft_params": draft_params,
                 },
                 indent=2,
             )
         )
     elif args.command == "init-checkpoint":
-        target, draft = _load_or_create_models(None, None, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer)
-        target_dir = target.save_checkpoint(args.out_dir / "target")
-        draft_dir = draft.save_checkpoint(args.out_dir / "draft")
+        try:
+            target, draft = _load_or_create_models(
+                None, None, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
+            )
+            target_dir = target.save_checkpoint(args.out_dir / "target")
+            draft_dir = draft.save_checkpoint(args.out_dir / "draft")
+        except (OSError, ValueError, KeyError) as exc:
+            p_init.error(str(exc))
         print(f"Saved {target.config.precision.upper()} checkpoints to {target_dir} and {draft_dir}")
     elif args.command == "benchmark":
-        target, draft = _load_or_create_models(
-            args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
-        )
-        tok = create_tokenizer(target.config.tokenizer, target.config.vocab_size)
-        default = (TOKI_PONA_PROMPT if tok.name == "toki-pona"
-                   else "FP64 precision enables exact MoE routing:")
+        if args.max_tokens < 1:
+            p_bench.error("--max-tokens must be >= 1")
+        if args.draft_steps < 1:
+            p_bench.error("--draft-steps must be >= 1")
+        if not math.isfinite(args.temperature) or args.temperature < 0.0:
+            p_bench.error("--temperature must be >= 0.0")
         try:
+            target, draft = _load_or_create_models(
+                args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
+            )
+            tok = create_tokenizer(target.config.tokenizer, target.config.vocab_size)
+            default = (TOKI_PONA_PROMPT if tok.name == "toki-pona"
+                       else "FP64 precision enables exact MoE routing:")
             prompt_ids = tok.encode(default if args.prompt is None else args.prompt)
-        except ValueError as exc:
-            p_bench.error(str(exc))
-        decoder = SpeculativeDecoder(target, draft)
-        spec_tokens, spec_stats = decoder.generate(
-            prompt_ids,
-            max_new_tokens=args.max_tokens,
-            config=SpeculativeConfig(
-                draft_steps=args.draft_steps,
+            decoder = SpeculativeDecoder(target, draft)
+            spec_tokens, spec_stats = decoder.generate(
+                prompt_ids,
+                max_new_tokens=args.max_tokens,
+                config=SpeculativeConfig(
+                    draft_steps=args.draft_steps,
+                    max_draft_steps=max(8, args.draft_steps),
+                    temperature=args.temperature,
+                    seed=42,
+                ),
+                eos_token_id=tok.eos_token_id,
+            )
+            base_tokens, base_stats = autoregressive_generate(
+                target,
+                prompt_ids,
+                max_new_tokens=args.max_tokens,
                 temperature=args.temperature,
+                eos_token_id=tok.eos_token_id,
                 seed=42,
-            ),
-            eos_token_id=tok.eos_token_id,
-        )
-        base_tokens, base_stats = autoregressive_generate(
-            target,
-            prompt_ids,
-            max_new_tokens=args.max_tokens,
-            temperature=args.temperature,
-            eos_token_id=tok.eos_token_id,
-            seed=42,
-        )
-        report = {
-            "target_precision": target.config.precision,
-            "tokenizer": target.config.tokenizer,
-            "draft_precision": draft.config.precision,
-            "exact_greedy_match": spec_tokens == base_tokens if args.temperature == 0.0 else None,
-            "speedup": base_stats.total_time_s / max(spec_stats.total_time_s, 1e-12),
-            "speculative": spec_stats.to_dict(),
-            "autoregressive": base_stats.to_dict(),
-        }
-        result_path = save_benchmark_result(args.results_dir, "speculative", report)
+            )
+            report = {
+                "target_precision": target.config.precision,
+                "tokenizer": target.config.tokenizer,
+                "draft_precision": draft.config.precision,
+                "exact_greedy_match": spec_tokens == base_tokens if args.temperature == 0.0 else None,
+                "speedup": (
+                    base_stats.total_time_s / spec_stats.total_time_s
+                    if spec_stats.total_time_s > 0.0
+                    else 0.0
+                ),
+                "speculative": spec_stats.to_dict(),
+                "autoregressive": base_stats.to_dict(),
+            }
+            result_path = save_benchmark_result(args.results_dir, "speculative", report)
+        except (OSError, ValueError, KeyError) as exc:
+            p_bench.error(str(exc))
+        # Keep stdout parseable as a single JSON document for CLI consumers.
         print(json.dumps(report, indent=2))
-        print(f"Saved benchmark results to {result_path}")
+        print(f"Saved benchmark results to {result_path}", file=sys.stderr)
     elif args.command == "benchmark-qa":
         from .qa_benchmark import evaluate_benchmark
 
@@ -200,35 +283,58 @@ def main() -> None:
                 output = args.save_predictions.resolve()
                 if any(output == path.resolve() for path in inputs):
                     raise ValueError("--save-predictions must differ from the dataset and checkpoint files")
+                if output.is_dir():
+                    raise ValueError(f"--save-predictions must not be a directory: {args.save_predictions}")
+                if not output.parent.is_dir():
+                    raise ValueError(
+                        f"--save-predictions parent directory does not exist: {output.parent}"
+                    )
             report, answers = evaluate_benchmark(
                 args.dataset, args.data, prediction_file=args.predictions, checkpoint=args.target_ckpt,
                 limit=args.limit, evidence_dir=args.evidence_dir,
                 max_answer_tokens=64 if args.max_answer_tokens is None else args.max_answer_tokens,
             )
             if args.save_predictions:
-                args.save_predictions.write_text(
-                    json.dumps(answers, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                payload = json.dumps(answers, ensure_ascii=False, indent=2) + "\n"
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=output.parent,
+                    prefix=f".{output.name}.",
+                    suffix=".tmp",
                 )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_path, output)
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
             result_path = save_benchmark_result(args.results_dir, args.dataset, report)
             answers_path = (
                 save_benchmark_result(args.results_dir, f"{args.dataset}-answers", answers)
                 if answers is not None else None
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, KeyError) as exc:
             p_eval.error(str(exc))
+        # Keep stdout parseable as a single JSON document for CLI consumers.
         print(json.dumps(report, indent=2))
-        print(f"Saved benchmark results to {result_path}")
+        print(f"Saved benchmark results to {result_path}", file=sys.stderr)
         if answers_path is not None:
-            print(f"Saved generated answers to {answers_path}")
+            print(f"Saved generated answers to {answers_path}", file=sys.stderr)
     elif args.command == "serve":
-        target, draft = _load_or_create_models(
-            args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
-        )
-        app = create_app(
-            target_model=target,
-            draft_model=draft,
-            server_config=ServerConfig(host=args.host, port=args.port),
-        )
+        try:
+            target, draft = _load_or_create_models(
+                args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
+            )
+            app = create_app(
+                target_model=target,
+                draft_model=draft,
+                server_config=ServerConfig(host=args.host, port=args.port),
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            p_serve.error(str(exc))
         uvicorn.run(app, host=args.host, port=args.port)
     elif args.command == "pack-tp4":
         from .studio import export_corpus
@@ -240,11 +346,22 @@ def main() -> None:
         except (OSError, ValueError) as exc:
             p_pack.error(str(exc))
     elif args.command == "unpack-tp4":
+        from .studio import _check_append_complete
+
         try:
-            with args.input.open("rb") as source:
+            path = args.input.resolve()
+            # A complete-looking last frame may still belong to an interrupted append.
+            _check_append_complete(path)
+            with path.open("rb") as source:
                 decode = TokiPonaTokenizer().decoder()
                 for codes in iter_tp4_codes(source.read, os.fstat(source.fileno()).st_size, 1024 * 1024):
                     sys.stdout.write(decode(codes))
+        except BrokenPipeError:
+            # Exit cleanly without argparse error when downstream closes stdout early (e.g. `head`).
+            try:
+                sys.stdout.close()
+            except OSError:
+                pass
         except (OSError, ValueError) as exc:
             p_unpack.error(str(exc))
     elif args.command == "train-gui":

@@ -99,3 +99,46 @@ def test_tpu_matrix_products() -> None:
     assert result.dtype == np.float32
     np.testing.assert_allclose(result, a @ b, rtol=2e-5, atol=2e-6)
     np.testing.assert_array_equal(ops.matmul(x[:, :0], weight.T[:0]), np.zeros_like(projected))
+
+
+def test_tpu_jit_static_transpose_and_min_flops(monkeypatch: pytest.MonkeyPatch) -> None:
+    device, highest = object(), object()
+    jit_calls = []
+    products = []
+
+    def fake_jit(fn, *, static_argnames=(), device=None):
+        jit_calls.append((static_argnames, device))
+        return fn
+
+    jnp = SimpleNamespace(
+        matmul=lambda a, b, *, precision: (products.append((a.shape, b.shape)) or (a @ b))
+    )
+    jax = SimpleNamespace(
+        local_devices=lambda *, backend: [device],
+        device_put=lambda arr, target: arr,
+        jit=fake_jit,
+        numpy=jnp,
+        lax=SimpleNamespace(Precision=SimpleNamespace(HIGHEST=highest)),
+    )
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    monkeypatch.setitem(sys.modules, "jax.numpy", jnp)
+    monkeypatch.setenv("FP64_MOE_TPU_DEVICE", "0")
+    monkeypatch.setenv("FP64_MOE_TPU_MIN_FLOPS", "100")
+    monkeypatch.delenv("FP64_MOE_CUDA_DEVICE", raising=False)
+    monkeypatch.delenv("FP64_MOE_DISABLE_NATIVE", raising=False)
+
+    selected = backend._FP64NativeBackend()
+    assert jit_calls == [(("transpose_b",), None)]
+    products.clear()
+
+    # 2 * 2 * 4 * 3 = 48 FLOPs < 100 -> stays on CPU
+    x_small = np.ones((2, 3), dtype=np.float32)
+    w_small = np.ones((4, 3), dtype=np.float32)
+    selected.gemm_nt(x_small, w_small, dtype=np.dtype(np.float32))
+    assert products == []
+
+    # 2 * 5 * 5 * 5 = 250 FLOPs >= 100 -> dispatches through jitted TPU kernel
+    x_large = np.ones((5, 5), dtype=np.float32)
+    w_large = np.ones((5, 5), dtype=np.float32)
+    selected.gemm_nt(x_large, w_large, dtype=np.dtype(np.float32))
+    assert products == [((5, 5), (5, 5))]

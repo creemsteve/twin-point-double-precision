@@ -22,6 +22,39 @@ _MAGNITUDES = {
     "int1": np.array([1], dtype=np.float32),
 }
 
+# Precompute unit-scaled levels and dtype-matched midpoints once to avoid
+# per-call divisions and repeated float32->float64 midpoint promotions.
+_UNIT_LEVELS = {
+    precision: (levels / levels[-1]).astype(np.float32)
+    for precision, levels in _MAGNITUDES.items()
+}
+_MIDPOINTS_FP32 = {
+    precision: (levels[:-1] + levels[1:]) * np.float32(0.5)
+    for precision, levels in _MAGNITUDES.items()
+}
+_MIDPOINTS_FP64 = {
+    precision: midpoints.astype(np.float64)
+    for precision, midpoints in _MIDPOINTS_FP32.items()
+}
+_INT2_LOW_SCALE = np.float32(1.0) / np.float32(3.0)
+
+# Precompute byte->(high_nibble, low_nibble) lookup tables so PackedInt4.unpack()
+# decodes two nibbles per byte with minimal temporary allocations.
+def _build_int4_pair_luts() -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    nibbles = np.arange(16, dtype=np.int32)
+    signed_vals = ((nibbles ^ 8) - 8).astype(np.float32) / np.float32(7)
+    log_vals = np.ldexp(np.ones(16, dtype=np.float32), nibbles - 15)
+    log_vals[0] = np.float32(0.0)
+    bytes_idx = np.arange(256, dtype=np.int32)
+    hi = bytes_idx >> 4
+    lo = bytes_idx & 15
+    signed_pairs = np.stack((signed_vals[hi], signed_vals[lo]), axis=-1)
+    log_pairs = np.stack((log_vals[hi], log_vals[lo]), axis=-1)
+    return signed_pairs, log_pairs
+
+
+_SIGNED_PAIR_LUT, _LOG_UNSIGNED_PAIR_LUT = _build_int4_pair_luts()
+
 
 def quantize(values: NDArray[np.floating], precision: Precision) -> NDArray[np.floating]:
     """Round each last-axis vector to signed levels scaled by its absolute peak."""
@@ -30,14 +63,25 @@ def quantize(values: NDArray[np.floating], precision: Precision) -> NDArray[np.f
         return values
     # Preserve non-finite values for the model's numerical health checks.
     finite = np.isfinite(values)
-    magnitude = np.where(finite, np.abs(values), 0)
+    magnitude = np.where(finite, np.abs(values), values.dtype.type(0))
     peak = np.max(magnitude, axis=-1, keepdims=True)
-    normalized = magnitude / np.where(peak > 0, peak, 1) * levels[-1]
-    # Midpoints partition the quantizer. Integer modes use their smallest
-    # signed magnitude for zero inputs when the vector scale is nonzero.
-    midpoints = (levels[:-1] + levels[1:]) * 0.5
-    rounded = levels[np.searchsorted(midpoints, normalized, side="right")]
-    dequantized = np.copysign((rounded / levels[-1]) * peak, values)
+    if precision == "int1":
+        # INT1 has a single positive level (1); every finite value maps to +-peak.
+        dequantized = np.copysign(peak, values)
+        return np.where(finite, dequantized, values)
+    denom = np.where(peak > 0, peak, peak.dtype.type(1))
+    normalized = (magnitude / denom) * levels[-1]
+    if precision == "int2":
+        # INT2 has two levels {1, 3} with midpoint 2, avoiding searchsorted overhead.
+        scale = np.where(normalized >= np.float32(2.0), np.float32(1.0), _INT2_LOW_SCALE)
+    else:
+        midpoints = (
+            _MIDPOINTS_FP64[precision]
+            if normalized.dtype == np.float64
+            else _MIDPOINTS_FP32[precision]
+        )
+        scale = _UNIT_LEVELS[precision][np.searchsorted(midpoints, normalized, side="right")]
+    dequantized = np.copysign(scale * peak, values).astype(values.dtype, copy=False)
     return np.where(finite, dequantized, values)
 
 
@@ -45,6 +89,8 @@ class PackedInt4:
     """Packed nibbles with an FP32 peak per last-axis vector."""
 
     def __init__(self, shape: tuple[int, ...], *, log_unsigned: bool = False) -> None:
+        if len(shape) < 1 or any(dim < 0 for dim in shape):
+            raise ValueError(f"PackedInt4 requires >=1D non-negative shape, got {shape}")
         self.shape = shape
         self.log_unsigned = log_unsigned
         self.size = int(np.prod(shape))
@@ -52,15 +98,14 @@ class PackedInt4:
         self.peaks = np.zeros((*shape[:-1], 1), dtype=np.float32)
 
     def update(self, values: NDArray[np.floating], rows=...) -> None:
-        codes = self.codes[rows]
-        peaks = self.peaks[rows]
+        target_prefix = self.codes[rows].shape[:-1]
         values = np.asarray(values, dtype=np.float32)
-        if values.shape != (*codes.shape[:-1], self.shape[-1]):
+        if values.shape != (*target_prefix, self.shape[-1]):
             raise ValueError("INT4 values do not match the packed tensor shape")
         if not np.isfinite(values).all():
             raise ValueError("INT4 cannot represent non-finite values")
         peak = np.max(np.abs(values), axis=-1, keepdims=True, initial=0)
-        normalized = values / np.where(peak > 0, peak, 1)
+        normalized = values / np.where(peak > 0, peak, peak.dtype.type(1))
         if self.log_unsigned:
             # AdamW variance can span several orders of magnitude. Preserve
             # exact zero and encode positive levels from peak/2**14 to peak.
@@ -75,8 +120,9 @@ class PackedInt4:
         packed = nibbles[..., ::2] << 4
         low = nibbles[..., 1::2]
         packed[..., :low.shape[-1]] |= low
-        codes[...] = packed
-        peaks[...] = peak
+        # Write via __setitem__ so fancy/boolean row indices update storage in-place.
+        self.codes[rows] = packed
+        self.peaks[rows] = peak
 
     def _nibbles(self, rows=...) -> NDArray[np.int8]:
         codes = self.codes[rows]
@@ -91,13 +137,13 @@ class PackedInt4:
         return (self._nibbles(rows) ^ 8) - 8
 
     def unpack(self, rows=...) -> NDArray[np.float32]:
-        if self.log_unsigned:
-            nibbles = self._nibbles(rows)
-            values = np.ldexp(np.ones(nibbles.shape, dtype=np.float32), nibbles - 15)
-            values[nibbles == 0] = 0
-        else:
-            values = self.signed_levels(rows).astype(np.float32) / np.float32(7)
-        return values * self.peaks[rows]
+        codes = self.codes[rows]
+        lut = _LOG_UNSIGNED_PAIR_LUT if self.log_unsigned else _SIGNED_PAIR_LUT
+        values = lut[codes].reshape(*codes.shape[:-1], codes.shape[-1] * 2)
+        if self.shape[-1] & 1:
+            return values[..., :self.shape[-1]] * self.peaks[rows]
+        values *= self.peaks[rows]
+        return values
 
     def restore(self, codes: np.ndarray, peaks: np.ndarray) -> None:
         if (codes.dtype != np.uint8 or codes.shape != self.codes.shape

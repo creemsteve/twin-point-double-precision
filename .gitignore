@@ -11,3 +11,13 @@ dist/
 .ruff_cache/
 *.npz
 .env
+.DS_Store
+*.dylib
+*.pyd
+*.dll
+.venv/
+venv/
+.pdf-text-cache/
+.tp4-index-cache/
+.fp64-append-*.journal
+.fp64-publication.lock

@@ -1,20 +1,46 @@
-CXX ?= g++
-CXXFLAGS := -O3 -std=c++20 -fPIC -shared -Wall -Wextra -Werror -DACCELERATE_NEW_LAPACK
-ARCH_FLAGS :=
-LDFLAGS :=
-
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-ifeq ($(UNAME_M),arm64)
-  ARCH_FLAGS := -mcpu=native
+# Prefer clang++ on Darwin so Homebrew GCC does not break -framework Accelerate.
+ifeq ($(origin CXX),default)
   ifeq ($(UNAME_S),Darwin)
-    LDFLAGS := -framework Accelerate
+    CXX := clang++
+  else
+    CXX := g++
   endif
-else ifeq ($(UNAME_M),aarch64)
-  ARCH_FLAGS := -mcpu=native
-else
-  ARCH_FLAGS := -mavx2 -mfma
+endif
+
+CXXFLAGS ?= -O3
+EXTRA_CXXFLAGS ?=
+BASE_CXXFLAGS := -std=c++20 -fPIC -shared -Wall -Wextra -Werror
+ARCH_FLAGS ?=
+LDFLAGS ?=
+FP64_MOE_PORTABLE ?= 0
+OPENMP ?= 0
+
+ifeq ($(UNAME_S),Darwin)
+  BASE_CXXFLAGS += -DACCELERATE_NEW_LAPACK
+  LDFLAGS += -framework Accelerate
+endif
+
+ifeq ($(OPENMP),1)
+  ifeq ($(UNAME_S),Darwin)
+    BASE_CXXFLAGS += -Xpreprocessor -fopenmp
+    LDFLAGS += -lomp
+  else
+    BASE_CXXFLAGS += -fopenmp
+    LDFLAGS += -fopenmp
+  endif
+endif
+
+ifeq ($(strip $(ARCH_FLAGS)),)
+  ifneq ($(FP64_MOE_PORTABLE),1)
+    ifneq (,$(filter $(UNAME_M),arm64 aarch64))
+      ARCH_FLAGS := -mcpu=native
+    else ifneq (,$(filter $(UNAME_M),x86_64 amd64))
+      ARCH_FLAGS := -mavx2 -mfma
+    endif
+  endif
 endif
 
 TARGET := src/fp64_moe/_libfp64_kernels.so
@@ -30,16 +56,16 @@ kernels: $(TARGET)
 
 $(TARGET): $(SRC)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(ARCH_FLAGS) $< -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(BASE_CXXFLAGS) $(EXTRA_CXXFLAGS) $(ARCH_FLAGS) $< -o $@ $(LDFLAGS)
 
 clean:
 	rm -f $(TARGET)
 
 test: kernels
-	pytest -v
+	"$(PYTHON)" -m pytest -v
 
 bench: kernels
-	python3 scripts/demo_benchmark.py
+	"$(PYTHON)" scripts/demo_benchmark.py
 
 studio:
 	PYTHONPATH=src "$(PYTHON)" -m fp64_moe.studio_ui

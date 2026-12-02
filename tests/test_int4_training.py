@@ -1,8 +1,11 @@
+import warnings
+
 import numpy as np
 import pytest
 
 from fp64_moe import BACKEND, FP64AdamW, FP64MoETransformer, ModelConfig, TokiPonaTokenizer, train_step
 from fp64_moe.quantization import PackedInt4, pack_int4
+from fp64_moe.train import compute_kl_distillation_loss
 
 
 @pytest.mark.parametrize("width", [0, 1, 35, 64])
@@ -72,3 +75,146 @@ def test_int4_training_learns_with_integer_matrix_products_and_packed_state(monk
     for states in (optimizer.m, optimizer.v, optimizer.comp):
         assert all(isinstance(state, PackedInt4) for state in states.values())
     assert np.isfinite(model.forward(inputs).logits).all()
+
+
+def test_int4_non_finite_gradient_step_skips_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = FP64MoETransformer(ModelConfig(
+        vocab_size=32, precision="int4", hidden_dim=12,
+        num_layers=1, num_heads=2, num_kv_heads=1, max_seq_len=16,
+        moe=None, dense_intermediate_dim=20,
+    ))
+    params = model.named_parameters()
+    optimizer = FP64AdamW(params, lr=0.004)
+    before_codes = {k: v.codes.copy() for k, v in params.items()}
+    before_peaks = {k: v.peaks.copy() for k, v in params.items()}
+
+    orig_backward = model.blocks[0].backward
+
+    def non_finite_backward(d_out, state, include_aux_loss=True):
+        d_x, grads = orig_backward(d_out, state, include_aux_loss=include_aux_loss)
+        grads["attn.wo"][0, 0] = np.inf
+        return d_x, grads
+
+    monkeypatch.setattr(model.blocks[0], "backward", non_finite_backward)
+    res = train_step(model, optimizer, [[1, 2, 3]], [[2, 3, 4]])
+    assert not np.isfinite(res.grad_norm)
+    assert optimizer.step_count == 0
+    for k, v in params.items():
+        np.testing.assert_array_equal(v.codes, before_codes[k])
+        np.testing.assert_array_equal(v.peaks, before_peaks[k])
+
+
+def test_int4_optimizer_guards_variance_overflow_without_clipping() -> None:
+    p = PackedInt4((2, 4))
+    p.update(np.ones((2, 4), dtype=np.float32) * 0.1)
+    opt = FP64AdamW({"p": p}, lr=1e-3, max_grad_norm=None)
+    # Finite FP32 gradient whose square overflows float32 max (3.4e38).
+    big_grad = np.full((2, 4), 1e20, dtype=np.float32)
+    norm = opt.step({"p": big_grad})
+    assert np.isfinite(norm)
+    assert opt.step_count == 1
+    assert np.all(np.isfinite(p.unpack()))
+    assert np.all(np.isfinite(opt.v["p"].unpack()))
+
+
+def test_int4_optimizer_candidate_overflow_is_atomic() -> None:
+    p1 = PackedInt4((2, 4))
+    p2 = PackedInt4((2, 4))
+    p1.update(np.ones((2, 4), dtype=np.float32) * 0.25)
+    # Near float32 max so a finite step pushes candidate past float32 max into inf.
+    p2.update(np.full((2, 4), np.finfo(np.float32).max * 0.9, dtype=np.float32))
+    opt = FP64AdamW({"p1": p1, "p2": p2}, lr=1e38, weight_decay=0.0, max_grad_norm=None)
+    p1_codes_before = p1.codes.copy()
+    p1_peaks_before = p1.peaks.copy()
+    m1_peaks_before = opt.m["p1"].peaks.copy()
+    v1_peaks_before = opt.v["p1"].peaks.copy()
+
+    grads = {
+        "p1": np.ones((2, 4), dtype=np.float32),
+        "p2": -np.ones((2, 4), dtype=np.float32),
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(ValueError, match="non-finite"):
+            opt.step(grads)
+    assert opt.step_count == 0
+    np.testing.assert_array_equal(p1.codes, p1_codes_before)
+    np.testing.assert_array_equal(p1.peaks, p1_peaks_before)
+    np.testing.assert_array_equal(opt.m["p1"].peaks, m1_peaks_before)
+    np.testing.assert_array_equal(opt.v["p1"].peaks, v1_peaks_before)
+
+
+def test_int4_kv_cache_incremental_unpack_and_checkpoint_errors(tmp_path) -> None:
+    from fp64_moe.config import ModelConfig
+    from fp64_moe.model import FP64MoETransformer
+
+    cfg = ModelConfig(
+        vocab_size=32,
+        hidden_dim=16,
+        num_layers=1,
+        num_heads=2,
+        num_kv_heads=1,
+        max_seq_len=16,
+        dense_intermediate_dim=24,
+        moe=None,
+        precision="int4",
+    )
+    model = FP64MoETransformer(cfg)
+    cache = model.create_kv_cache(batch_size=1)
+    rng = np.random.default_rng(19)
+    for t in range(4):
+        k_t = rng.normal(size=(1, 1, 1, cfg.head_dim)).astype(np.float32)
+        v_t = rng.normal(size=(1, 1, 1, cfg.head_dim)).astype(np.float32)
+        k_view, v_view = cache.update(0, k_t, v_t)
+        prefix = (slice(None), slice(None), slice(t + 1))
+        np.testing.assert_array_equal(k_view, cache.layers[0].k.unpack(prefix))
+        np.testing.assert_array_equal(v_view, cache.layers[0].v.unpack(prefix))
+
+    # Verify missing .peak and shape mismatch errors when loading INT4 checkpoints.
+    ckpt = model.save_checkpoint(tmp_path / "int4_ckpt")
+    npz_path = ckpt / "weights_fp64.npz"
+    with np.load(npz_path) as data:
+        payload = {k: data[k] for k in data.files}
+    payload_no_peak = {k: v for k, v in payload.items() if k != "embed_tokens.peak"}
+    np.savez(npz_path, **payload_no_peak)
+    with pytest.raises(KeyError, match="embed_tokens.peak"):
+        FP64MoETransformer.load_checkpoint(ckpt)
+
+    payload_bad_shape = dict(payload)
+    payload_bad_shape["embed_tokens"] = np.zeros((2, 2), dtype=np.uint8)
+    np.savez(npz_path, **payload_bad_shape)
+    with pytest.raises(ValueError, match="embed_tokens"):
+        FP64MoETransformer.load_checkpoint(ckpt)
+
+
+@pytest.mark.parametrize(
+    ("precision", "dtype", "lr"),
+    [
+        ("fp16", np.float16, 1e5),
+        ("fp32", np.float32, 1e38),
+    ],
+)
+def test_fp64_adamw_non_packed_overflow_keeps_finite_residual(precision, dtype, lr) -> None:
+    p = np.full((2, 4), np.finfo(dtype).max * dtype(0.9), dtype=dtype)
+    opt = FP64AdamW({"p": p}, lr=lr, precision=precision, weight_decay=0.0, max_grad_norm=None)
+    grad = np.full((2, 4), -1.0, dtype=dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        opt.step({"p": grad})
+    assert np.all(np.isfinite(opt.comp["p"]))
+    np.testing.assert_array_equal(opt.comp["p"], np.zeros_like(opt.comp["p"]))
+
+
+def test_compute_kl_distillation_loss_preserves_fp32_dtype() -> None:
+    rng = np.random.default_rng(42)
+    student_f32 = rng.normal(size=(2, 3, 16)).astype(np.float32)
+    teacher_f32 = rng.normal(size=(2, 3, 16)).astype(np.float32)
+    loss_f32, d_student_f32 = compute_kl_distillation_loss(student_f32, teacher_f32, temperature=2.5)
+    assert np.isfinite(loss_f32)
+    assert d_student_f32.dtype == np.float32
+
+    loss_f64, d_student_f64 = compute_kl_distillation_loss(
+        student_f32.astype(np.float64), teacher_f32.astype(np.float64), temperature=2.5
+    )
+    assert np.isfinite(loss_f64)
+    assert d_student_f64.dtype == np.float64

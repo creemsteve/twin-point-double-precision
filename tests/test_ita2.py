@@ -9,6 +9,7 @@ from fp64_moe import FP64MoETransformer, ITA2Tokenizer
 from fp64_moe import studio
 from fp64_moe.server import create_app
 from fp64_moe.studio import TrainingSettings, TrainingStudio
+from fp64_moe.tokenizer import _approximate_ita2
 
 
 def test_ita2_code_values_and_shifted_continuation():
@@ -101,3 +102,21 @@ def test_append_binary_ita2_resets_figures_at_the_boundary(tmp_path):
     assert result.total_bytes == len(added)
     assert destination.read_bytes() == original + added
     assert ITA2Tokenizer().decode([code + 4 for code in destination.read_bytes()]) == "A1\nB2"
+
+
+def test_ita2_approximate_lru_cache_and_decoder_final_flag():
+    _approximate_ita2.cache_clear()
+    tok = ITA2Tokenizer()
+    tokens, figures = tok.encode_chunk("ééé111éé")
+    info_first = _approximate_ita2.cache_info()
+    assert info_first.maxsize == 2048
+    assert info_first.hits >= 5
+    assert info_first.misses == 2
+
+    # Second call reuses cached character approximations without adding misses.
+    tokens2, figures2 = tok.encode_chunk("ééé111éé")
+    assert (tokens2, figures2) == (tokens, figures)
+    assert _approximate_ita2.cache_info().misses == 2
+
+    dec = tok.decoder()
+    assert dec(tokens[:2], final=False) + dec(tokens[2:], final=True) == "EEE111EE"

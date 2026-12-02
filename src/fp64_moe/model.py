@@ -27,6 +27,15 @@ from .ops import (
 from .quantization import PackedInt4, quantize, store_weight, unpack_weight
 
 
+def _store_grad(grad: FloatArray, precision: Precision) -> Weight:
+    """Store a gradient tensor in the configured precision, preserving non-finite FP32 grads for INT4."""
+    if precision == "int4" and not np.isfinite(grad).all():
+        # PackedInt4 cannot encode NaN/Inf; return raw FP32 so FP64AdamW.step()
+        # can detect the non-finite norm and skip the step without crashing.
+        return grad.astype(np.float32, copy=False)
+    return store_weight(grad, precision)
+
+
 def _rmsnorm_backward(
     d_out: FloatArray,
     x: FloatArray,
@@ -61,27 +70,42 @@ class ModelOutput:
 class TransformerBlock:
     """Single Transformer block with GQA and either MoE or Dense SwiGLU FFN."""
 
-    def __init__(self, config: ModelConfig, layer_idx: int, rng: np.random.Generator) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        layer_idx: int,
+        rng: np.random.Generator,
+        *,
+        _init_weights: bool = True,
+    ) -> None:
         self.config = config
         self.layer_idx = layer_idx
-        self.norm1_w = store_weight(
-            np.ones(config.hidden_dim, dtype=config.parameter_dtype), config.precision
-        )
-        self.attn = GroupedQueryAttention(config, rng)
-        self.norm2_w = store_weight(
-            np.ones(config.hidden_dim, dtype=config.parameter_dtype), config.precision
-        )
+
+        def norm_weight() -> Weight:
+            if not _init_weights:
+                if config.precision == "int4":
+                    return PackedInt4((config.hidden_dim,))
+                return np.empty(config.hidden_dim, dtype=config.parameter_dtype)
+            return store_weight(
+                np.ones(config.hidden_dim, dtype=config.parameter_dtype), config.precision
+            )
+
+        self.norm1_w = norm_weight()
+        self.attn = GroupedQueryAttention(config, rng, _init_weights=_init_weights)
+        self.norm2_w = norm_weight()
 
         self.is_moe = config.moe is not None
         if config.moe is not None:
             self.ffn: FP64MoELayer | SwiGLUFFN = FP64MoELayer(
                 config.hidden_dim, config.moe, config.init_std, rng,
                 dtype=config.parameter_dtype, precision=config.precision,
+                _init_weights=_init_weights,
             )
         else:
             self.ffn = SwiGLUFFN(
                 config.hidden_dim, config.dense_intermediate_dim, config.init_std, rng,
                 dtype=config.parameter_dtype, precision=config.precision,
+                _init_weights=_init_weights,
             )
 
     def parameters(self) -> dict[str, Weight]:
@@ -182,28 +206,40 @@ class TransformerBlock:
 class FP64MoETransformer:
     """FP64-focused Mixture-of-Experts Decoder-Only Language Model."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig, *, _init_weights: bool = True) -> None:
         self.config = config
         self.rng = np.random.default_rng(config.seed)
         assert config.head_dim is not None
 
-        embedding = self.rng.normal(
-            0.0, config.init_std, (config.vocab_size, config.hidden_dim)
-        ).astype(config.parameter_dtype)
-        self.embed_tokens = store_weight(embedding, config.precision)
+        def matrix_weight(rows: int, cols: int) -> Weight:
+            if not _init_weights:
+                if config.precision == "int4":
+                    return PackedInt4((rows, cols))
+                return np.empty((rows, cols), dtype=config.parameter_dtype)
+            values = self.rng.normal(0.0, config.init_std, (rows, cols)).astype(
+                config.parameter_dtype
+            )
+            return store_weight(values, config.precision)
+
+        self.embed_tokens = matrix_weight(config.vocab_size, config.hidden_dim)
         self.blocks = [
-            TransformerBlock(config, idx, self.rng) for idx in range(config.num_layers)
+            TransformerBlock(config, idx, self.rng, _init_weights=_init_weights)
+            for idx in range(config.num_layers)
         ]
-        self.norm_f_w = store_weight(
-            np.ones(config.hidden_dim, dtype=config.parameter_dtype), config.precision
-        )
+        if not _init_weights:
+            self.norm_f_w: Weight = (
+                PackedInt4((config.hidden_dim,))
+                if config.precision == "int4"
+                else np.empty(config.hidden_dim, dtype=config.parameter_dtype)
+            )
+        else:
+            self.norm_f_w = store_weight(
+                np.ones(config.hidden_dim, dtype=config.parameter_dtype), config.precision
+            )
         if config.tie_word_embeddings:
             self.lm_head_w = self.embed_tokens
         else:
-            head = self.rng.normal(
-                0.0, config.init_std, (config.vocab_size, config.hidden_dim)
-            ).astype(config.parameter_dtype)
-            self.lm_head_w = store_weight(head, config.precision)
+            self.lm_head_w = matrix_weight(config.vocab_size, config.hidden_dim)
 
         self.cos_tab, self.sin_tab = precompute_rope_tables(
             config.max_seq_len, config.head_dim, config.rope_theta
@@ -211,7 +247,7 @@ class FP64MoETransformer:
         self.cos_tab = self.cos_tab.astype(config.compute_dtype, copy=False)
         self.sin_tab = self.sin_tab.astype(config.compute_dtype, copy=False)
         self.precision_tracker = FP64PrecisionTracker()
-        if config.precision in QUANTIZED_PRECISIONS:
+        if _init_weights and config.precision in QUANTIZED_PRECISIONS:
             for parameter in self.named_parameters().values():
                 parameter[...] = quantize(parameter, config.precision)
 
@@ -273,11 +309,19 @@ class FP64MoETransformer:
         ids = np.asarray(input_ids, dtype=np.int64)
         if ids.ndim == 1:
             ids = ids[None, :]
+        if ids.ndim != 2:
+            raise ValueError(f"Expected 1D or 2D input_ids, got shape {ids.shape}")
         bsz, seq_len = ids.shape
+        if bsz <= 0 or seq_len <= 0:
+            raise ValueError(f"input_ids must be non-empty, got shape {ids.shape}")
+        if start_pos < 0:
+            raise ValueError(f"start_pos must be >= 0, got {start_pos}")
         if start_pos + seq_len > self.config.max_seq_len:
             raise ValueError(
                 f"Sequence length {start_pos + seq_len} exceeds max_seq_len {self.config.max_seq_len}"
             )
+        if np.any(ids < 0) or np.any(ids >= self.config.vocab_size):
+            raise ValueError(f"Token IDs must be in [0, {self.config.vocab_size})")
 
         h = self._embed(ids)
         total_aux = 0.0
@@ -309,11 +353,11 @@ class FP64MoETransformer:
                 if expert_counts_sum is not None:
                     expert_counts_sum += stats.expert_counts
 
+        # Slice to the final token before final RMSNorm when only the last logit is needed.
+        if last_only:
+            h = np.ascontiguousarray(h[:, -1:, :], dtype=self.config.compute_dtype)
         h_norm, _ = rmsnorm_forward(h, self.norm_f_w, self.config.rms_norm_eps)
         self.precision_tracker.observe_activations(h_norm)
-
-        if last_only:
-            h_norm = np.ascontiguousarray(h_norm[:, -1:, :], dtype=self.config.compute_dtype)
         logits = linear_forward(h_norm, self.lm_head_w)
 
         n_moe_layers = max(1, len(entropies))
@@ -348,12 +392,34 @@ class FP64MoETransformer:
         tgt = np.asarray(targets, dtype=np.int64)
         if tgt.ndim == 1:
             tgt = tgt[None, :]
+        if ids.ndim != 2 or tgt.ndim != 2:
+            raise ValueError(f"Expected 1D or 2D inputs/targets, got {ids.shape} and {tgt.shape}")
+        if ids.shape != tgt.shape:
+            raise ValueError(f"input_ids shape {ids.shape} != targets shape {tgt.shape}")
+        if ids.shape[0] <= 0 or ids.shape[1] <= 0:
+            raise ValueError(f"input_ids must be non-empty, got shape {ids.shape}")
+        if ids.shape[1] > self.config.max_seq_len:
+            raise ValueError(
+                f"Sequence length {ids.shape[1]} exceeds max_seq_len {self.config.max_seq_len}"
+            )
+        if np.any(ids < 0) or np.any(ids >= self.config.vocab_size):
+            raise ValueError(f"Token IDs must be in [0, {self.config.vocab_size})")
+        # Negative targets remain valid ignore indices; reject targets >= vocab_size upfront.
+        if np.any(tgt >= self.config.vocab_size):
+            raise ValueError(f"Target token IDs must be < {self.config.vocab_size}")
 
         h = self._embed(ids)
         block_states: list[dict[str, Any]] = []
         total_aux = 0.0
         total_z = 0.0
         moe_layers = 0
+        # Only pass self.rng when router jitter is enabled so rng=None keeps
+        # deterministic RNG state untouched for jitter-free runs.
+        moe_rng = (
+            self.rng
+            if (self.config.moe is not None and self.config.moe.router_jitter_noise > 0.0)
+            else None
+        )
 
         for blk in self.blocks:
             h, stats, st = blk.forward(
@@ -363,7 +429,7 @@ class FP64MoETransformer:
                 kv_cache=None,
                 start_pos=0,
                 training=True,
-                rng=None,
+                rng=moe_rng,
                 return_state=True,
             )
             assert st is not None
@@ -381,9 +447,12 @@ class FP64MoETransformer:
         ce_loss, d_logits_2d = cross_entropy_loss(
             logits.reshape(bsz * seq_len, vocab), tgt.reshape(-1)
         )
+        del logits
         d_logits = d_logits_2d.reshape(bsz, seq_len, vocab)
+        del d_logits_2d
 
-        # Normalize MoE aux/z loss terms consistently across layers
+        # Sum aux/z losses across MoE layers in total_loss (matching the backward pass
+        # and FP32DeviceTrainer); metrics below report the per-layer mean for logging.
         aux_term = 0.0
         z_term = 0.0
         if include_aux_loss and self.config.moe is not None and moe_layers > 0:
@@ -393,30 +462,36 @@ class FP64MoETransformer:
 
         grads: dict[str, Weight] = {}
         d_logits_flat = d_logits.reshape(-1, vocab)
+        del d_logits
         h_norm_flat = h_norm.reshape(-1, self.config.hidden_dim)
         d_lm_head = matmul(d_logits_flat.T, h_norm_flat)
         d_h_norm = matmul(d_logits_flat, self.lm_head_w).reshape(bsz, seq_len, self.config.hidden_dim)
+        del d_logits_flat, h_norm, h_norm_flat
 
         d_h, d_norm_f_w = _rmsnorm_backward(d_h_norm, h_pre_norm, unpack_weight(self.norm_f_w), inv_rms_f)
+        # Drop final-head activations/gradients before running the block backward loop.
+        del h_pre_norm, d_h_norm, inv_rms_f
         # Store each completed gradient in the parameter precision used by
         # INT4 training. Other modes retain their existing compute-dtype arrays.
         precision = self.config.precision
-        grads["norm_f_w"] = store_weight(d_norm_f_w, precision)
+        grads["norm_f_w"] = _store_grad(d_norm_f_w, precision)
 
         for idx in reversed(range(len(self.blocks))):
+            blk_state = block_states.pop()
             d_h, blk_grads = self.blocks[idx].backward(
-                d_h, block_states[idx], include_aux_loss=include_aux_loss
+                d_h, blk_state, include_aux_loss=include_aux_loss
             )
+            del blk_state
             for k, v in blk_grads.items():
-                grads[f"blocks.{idx}.{k}"] = store_weight(v, precision)
+                grads[f"blocks.{idx}.{k}"] = _store_grad(v, precision)
 
         d_embed = np.zeros(self.embed_tokens.shape, dtype=self.config.compute_dtype)
         np.add.at(d_embed, ids.reshape(-1), d_h.reshape(-1, self.config.hidden_dim))
         if self.config.tie_word_embeddings:
-            grads["embed_tokens"] = store_weight(d_embed + d_lm_head, precision)
+            grads["embed_tokens"] = _store_grad(d_embed + d_lm_head, precision)
         else:
-            grads["embed_tokens"] = store_weight(d_embed, precision)
-            grads["lm_head_w"] = store_weight(d_lm_head, precision)
+            grads["embed_tokens"] = _store_grad(d_embed, precision)
+            grads["lm_head_w"] = _store_grad(d_lm_head, precision)
 
         metrics = {
             "total_loss": float(total_loss),
@@ -449,7 +524,8 @@ class FP64MoETransformer:
         if precision is not None:
             payload["precision"] = precision
         cfg = ModelConfig.from_dict(payload)
-        model = cls(cfg)
+        # Skip random weight sampling and initial quantization before loading .npz tensors.
+        model = cls(cfg, _init_weights=False)
         requantize = cfg.precision != saved_precision and cfg.precision in QUANTIZED_PRECISIONS
         with np.load(in_dir / "weights_fp64.npz") as data:
             params = model.named_parameters()
@@ -458,12 +534,24 @@ class FP64MoETransformer:
                     raise KeyError(f"Missing weight '{name}' in checkpoint {in_dir}")
                 loaded = data[name]
                 if saved_precision == "int4":
+                    peak_key = f"{name}.peak"
+                    if peak_key not in data:
+                        raise KeyError(f"Missing INT4 peak tensor '{peak_key}' in checkpoint {in_dir}")
                     packed = arr if isinstance(arr, PackedInt4) else PackedInt4(arr.shape)
-                    packed.restore(loaded, data[f"{name}.peak"])
+                    try:
+                        packed.restore(loaded, data[peak_key])
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Failed to restore INT4 weight '{name}' (expected shape {arr.shape}): {exc}"
+                        ) from exc
                     if packed is arr:
                         continue
                     loaded = packed.unpack()
                 if isinstance(arr, PackedInt4):
+                    if loaded.shape != arr.shape:
+                        raise ValueError(
+                            f"Shape mismatch for '{name}': expected {arr.shape}, got {loaded.shape}"
+                        )
                     arr.update(loaded)
                     continue
                 loaded = loaded.astype(arr.dtype, copy=False)

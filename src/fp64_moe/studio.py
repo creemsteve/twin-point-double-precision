@@ -4,23 +4,27 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import errno
 import hashlib
+import importlib.util
 import io
 import json
 import logging
 import math
 import os
 import platform
+import re
 import stat
 import sys
 import tempfile
 import time
 import uuid
 from bisect import bisect_right
-from concurrent.futures import CancelledError
+from collections import OrderedDict
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -29,19 +33,23 @@ from typing import BinaryIO, Literal
 import numpy as np
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from .backend import backend_info
-from .config import ModelConfig, MoEConfig, Precision
+from .attention import training_attention_query_rows
+from .backend import BACKEND, backend_info
+from .config import ModelConfig, MoEConfig, Precision, SpeculativeConfig
 from .input_formats import (
     BINARY_CORPUS_SUFFIXES, COMPRESSED_SUFFIXES, DOCUMENT_SUFFIXES, ITA2_SUFFIX, extract_text, is_supported_input, unicode_bom,
 )
 from .model import FP64MoETransformer
 from .ops import cross_entropy_loss
-from .speculative import autoregressive_generate
+from .speculative import SpeculativeDecoder, autoregressive_generate
 from .tokenizer import (
     ITA2_CODE_OFFSET, ITA2_FIGURES_SHIFT, ITA2_LETTERS_SHIFT, ITA2_VOCAB_SIZE,
-    ITA2Tokenizer, TokenizerName, create_tokenizer,
+    ITA2Tokenizer, TokenizerName, TokiPonaTokenizer, create_tokenizer,
 )
-from .toki_pona import TOKI_PONA_SUFFIX, TP4TokenReader, TP4Writer, encode_codes, iter_tp4_codes
+from .toki_pona import (
+    TOKI_PONA_PROMPT, TOKI_PONA_SUFFIX, TP4Index, TP4TokenReader, TP4Writer, cached_tp4_index, encode_codes,
+    iter_tp4_codes, save_tp4_index,
+)
 from .train import FP64AdamW, train_step
 
 MAX_DATA_BYTES = 2 * 1024 * 1024
@@ -145,16 +153,31 @@ def parameter_counts(config: ModelConfig) -> tuple[int, int]:
     return total, total - inactive
 
 
-def hardware_guidance(total_parameters: int, precision: Precision = "fp64") -> str:
-    """Give a conservative RAM tier for weights, gradients, and AdamW state."""
+def attention_workspace_bytes(config: ModelConfig, batch_size: int, context: int, *,
+                              validation_batch_size: int = 0) -> int:
+    """Estimate retained attention probabilities and score-sized work buffers."""
+    rows = training_attention_query_rows(config, batch_size, context)
+    dense_bytes = batch_size * config.num_heads * context**2 * config.compute_dtype.itemsize
+    # Backward handles one layer at a time. Only the dense path retains probabilities for every layer.
+    retained = config.num_layers * dense_bytes if rows == context else 0
+    tile_bytes = batch_size * config.num_heads * rows * context * config.compute_dtype.itemsize
+    # Evaluation uses dense attention, but releases each layer's scores before the next.
+    validation_bytes = validation_batch_size * config.num_heads * context**2 * config.compute_dtype.itemsize
+    return max(retained + 4 * tile_bytes, 4 * validation_bytes)
+
+
+def hardware_guidance(total_parameters: int, precision: Precision = "fp64", *,
+                      attention_bytes: int = 0) -> str:
+    """Estimate RAM for model state, training scratch space, and attention."""
     # Weights, gradients, three AdamW state arrays, scratch buffers, and the OS all need RAM.
     config = ModelConfig(precision=precision)
     bytes_per_parameter = config.parameter_dtype.itemsize + 7 * config.compute_dtype.itemsize
-    required_bytes = total_parameters * bytes_per_parameter + 2 * 1024**3
-    tiers_gb = (4, 8, 16, 32, 64, 128, 256)
-    ram_gb = next((tier for tier in tiers_gb if required_bytes <= tier * 1024**3), 256)
+    required_bytes = total_parameters * bytes_per_parameter + attention_bytes + 2 * 1024**3
+    ram_gb = 4
+    while required_bytes > ram_gb * 1024**3:
+        ram_gb *= 2
     cpu_cores = 16 if ram_gb >= 64 else 8 if ram_gb >= 16 else 4
-    return f"Suggested hardware: {cpu_cores}+ CPU cores · {ram_gb} GB RAM · GPU optional"
+    return f"Suggested hardware: {cpu_cores}+ CPU cores · {ram_gb} GiB RAM · GPU optional"
 
 
 def custom_model_config(*, hidden_dim: int = 128, layers: int = 4, experts: int = 8,
@@ -184,9 +207,12 @@ class TrainingSettings(BaseModel):
     text: str = Field(default="", max_length=MAX_DATA_BYTES)
     file_path: Path | None = None
     input_paths: tuple[Path, ...] = ()
+    validation_path: Path | None = None
     precision: Precision = "fp64"
     tokenizer: TokenizerName = "byte"
     preset: Literal["practice", "tiny", "small", "small_draft", "medium", "large", "custom"] = "practice"
+    training_backend: Literal["auto", "numpy", "torch"] = "auto"
+    torch_device: str = "auto"
     custom_hidden_dim: int = Field(default=128, ge=32, le=1024, multiple_of=32)
     custom_layers: int = Field(default=4, ge=1, le=24)
     custom_experts: int = Field(default=8, ge=2, le=64)
@@ -211,6 +237,15 @@ class TrainingSettings(BaseModel):
 class SampleRequest(BaseModel):
     run_id: str
     prompt: str = Field(min_length=1, max_length=256)
+    max_new_tokens: int = Field(default=80, ge=1, le=2048)
+    temperature: float = Field(default=0.7, ge=0.0, le=5.0)
+    top_k: int = Field(default=16, ge=0)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    seed: int | None = Field(default=42, ge=0)
+    draft_checkpoint: Path | None = None
+    use_speculative: bool = False
+    draft_steps: int = Field(default=4, ge=1, le=32)
+    adaptive_draft_steps: bool = True
 
 
 @dataclass(frozen=True)
@@ -220,6 +255,7 @@ class InputProgress:
     path: Path | None = None
     processed_bytes: int = 0
     total_bytes: int = 0
+    sources: tuple[Path, ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass
@@ -239,6 +275,25 @@ class Run:
     error: str | None = None
 
 
+def _probe_torch_runtime() -> dict:
+    """Detect optional PyTorch and CUDA availability without failing when torch is absent."""
+    if importlib.util.find_spec("torch") is None:
+        return {"available": False, "version": None, "cuda_available": False, "cuda_count": 0}
+    try:
+        import torch
+
+        cuda_ok = bool(torch.cuda.is_available())
+        cuda_count = int(torch.cuda.device_count()) if cuda_ok else 0
+        return {
+            "available": True,
+            "version": str(getattr(torch, "__version__", "unknown")),
+            "cuda_available": cuda_ok,
+            "cuda_count": cuda_count,
+        }
+    except (ImportError, OSError, RuntimeError):
+        return {"available": False, "version": None, "cuda_available": False, "cuda_count": 0}
+
+
 def _hardware() -> dict:
     native = backend_info()
     # NumPy also handles matrix products in the analytical backward pass.
@@ -253,12 +308,47 @@ def _hardware() -> dict:
         "native": native["simd_backend"] if native["native_loaded"] else None,
         "accelerate": native["accelerate_enabled"] or "accelerate" in blas.lower(),
         "neon": native["neon_enabled"],
+        "avx2_fma": native["avx2_fma_enabled"],
+        "int4_kernel": native["int4_cpu_kernel"],
+        "cuda_device": native["cuda_device"],
+        "cuda_devices": list(native["cuda_devices"]),
+        "cuda_error": native["cuda_error"],
+        "tpu_device": native["tpu_device"],
+        "tpu_error": native["tpu_error"],
+        "force_fallback": os.environ.get("FP64_MOE_DISABLE_NATIVE", "0") == "1",
+        "torch": _probe_torch_runtime(),
         "numpy_blas": blas,
     }
 
 
-def _check_dataset_size(size: int, window: int) -> None:
-    minimum = 2 * window
+def reload_backend(
+    *,
+    cuda_devices: str | None = None,
+    tpu_device: str | None = None,
+    force_fallback: bool | None = None,
+) -> dict:
+    """Apply accelerator environment settings, reload BACKEND, and return updated hardware info."""
+    if cuda_devices is not None:
+        cleaned_cuda = cuda_devices.strip()
+        if cleaned_cuda:
+            os.environ["FP64_MOE_CUDA_DEVICES"] = cleaned_cuda
+        else:
+            os.environ.pop("FP64_MOE_CUDA_DEVICES", None)
+            os.environ.pop("FP64_MOE_CUDA_DEVICE", None)
+    if tpu_device is not None:
+        cleaned_tpu = tpu_device.strip()
+        if cleaned_tpu:
+            os.environ["FP64_MOE_TPU_DEVICE"] = cleaned_tpu
+        else:
+            os.environ.pop("FP64_MOE_TPU_DEVICE", None)
+    if force_fallback is not None:
+        os.environ["FP64_MOE_DISABLE_NATIVE"] = "1" if force_fallback else "0"
+    BACKEND.reload()
+    return _hardware()
+
+
+def _check_dataset_size(size: int, window: int, *, separate_validation: bool = False) -> None:
+    minimum = window if separate_validation else 2 * window
     if size < minimum:
         raise ValueError(f"Add text or reduce context. This context needs at least {minimum} UTF-8 bytes.")
 
@@ -267,24 +357,55 @@ def _raise_walk_error(error: OSError) -> None:
     raise error
 
 
-def _input_files(paths: tuple[Path, ...], cancel: Event) -> Iterator[Path]:
+_BENCHMARK_ARTIFACT = re.compile(r"(?:quac|triviaqa)-(?:report|answers|(?:answers-)?\d{8}-\d{6}-\d{6})\.json")
+
+
+def _append_journal_path(destination: Path) -> Path:
+    # Hash the name to keep the sibling journal below filename length limits.
+    name = hashlib.sha256(os.fsencode(destination.name)).hexdigest()
+    return destination.with_name(f".fp64-append-{name}.journal")
+
+
+def _check_append_complete(resolved_path: Path) -> None:
+    if os.path.lexists(_append_journal_path(resolved_path)):
+        raise ValueError(f"Interrupted corpus append: {resolved_path}. Retry the append to recover the corpus.")
+
+
+def _input_files(paths: tuple[Path, ...], cancel: Event, *, destination: Path | None = None) -> Iterator[Path]:
     """Expand directory sources in a stable order and check for cancellation during discovery."""
+    output_info = None
+    if destination is not None:
+        with suppress(FileNotFoundError):
+            output_info = destination.stat()
     for source in paths:
         if cancel.is_set():
             return
         source = source.expanduser().resolve(strict=True)
         if not source.is_dir():
+            if source == destination or (output_info is not None and os.path.samestat(source.stat(), output_info)):
+                raise ValueError("Choose a corpus destination outside the explicitly selected input files.")
             yield source
             continue
         found = False
         # Follow explicitly selected paths, but skip symlinks encountered inside folders.
         for folder, directories, names in os.walk(source, onerror=_raise_walk_error):
-            directories.sort()
+            # Exclude project-generated caches and interrupted export staging directories.
+            directories[:] = sorted(
+                name for name in directories
+                if name not in {".pdf-text-cache", ".tp4-index-cache"} and not name.startswith(".fp64-corpus-")
+            )
             for name in sorted(names):
                 if cancel.is_set():
                     return
                 path = Path(folder) / name
+                # Explicit selections may still import these files. A lone config.json
+                # can be legitimate source data and is skipped only beside model weights.
+                if (path == destination or _BENCHMARK_ARTIFACT.fullmatch(name)
+                        or (name == "config.json" and (path.parent / "weights_fp64.npz").is_file())):
+                    continue
                 if is_supported_input(path) and not path.is_symlink():
+                    if output_info is not None and os.path.samestat(path.stat(), output_info):
+                        continue
                     found = True
                     yield path
             if cancel.is_set():
@@ -297,17 +418,18 @@ class _FileCorpus:
     """Expose multiple files as a seekable byte corpus with a newline between files."""
 
     def __init__(self, paths: tuple[Path, ...], cancel: Event, *, pdf_cache: Path | None = None,
-                 progress: Callable[[InputProgress], None] | None = None):
+                 progress: Callable[[InputProgress], None] | None = None, destination: Path | None = None):
         self.files: list[tuple[Path, os.stat_result]] = []
         self.sources: list[tuple[Path, os.stat_result]] = []
         self.starts: list[int] = []
         self.size = 0
         self.position = 0
-        self._index = -1
-        self._data: BinaryIO | None = None
+        # Bounded LRU cache of open source FDs to avoid open/fstat/close thrashing across reads.
+        self._open_files: OrderedDict[int, BinaryIO] = OrderedDict()
+        self._max_open_files = 32
         self.scan_cache_path: Path | None = None
         with ExitStack() as cleanup:
-            self._prepare(paths, cancel, cleanup, pdf_cache, progress)
+            self._prepare(paths, cancel, cleanup, pdf_cache, progress, destination)
             self._cleanup = cleanup.pop_all()
 
     @staticmethod
@@ -321,28 +443,41 @@ class _FileCorpus:
         return cache / f"{key}.utf8"
 
     def _prepare(self, paths: tuple[Path, ...], cancel: Event, cleanup: ExitStack,
-                 pdf_cache: Path | None, progress: Callable[[InputProgress], None] | None) -> None:
-        seen: set[Path] = set()
+                 pdf_cache: Path | None, progress: Callable[[InputProgress], None] | None,
+                 destination: Path | None) -> None:
         scratch = None
         if progress is not None:
             progress(InputProgress("discovering"))
-        for path in _input_files(paths, cancel):
-            if path in seen:
-                continue
+        # Discover the full ordered source list before running costly extractors.
+        paths = tuple(dict.fromkeys(_input_files(paths, cancel, destination=destination)))
+        if cancel.is_set():
+            return
+        if progress is not None:
+            progress(InputProgress("discovered", len(paths), sources=paths))
+        for path in paths:
+            if cancel.is_set():
+                return
             if progress is not None:
                 progress(InputProgress("importing", len(self.files), path, self.size))
             before = path.stat()
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError(f"Choose a regular training file. Cannot use {path}.")
-            seen.add(path)
+            _check_append_complete(path)
             original = (path, before)
             with self._open_checked(path, before) as source:
+                # BufferedReader.peek(4) may return fewer than 4 bytes; read and rewind on short peeks.
+                header = source.peek(4)
+                if len(header) < 4:
+                    pos = source.tell()
+                    header = source.read(4)
+                    source.seek(pos)
                 if path.suffix.lower() not in BINARY_CORPUS_SUFFIXES and (
-                    path.suffix.lower() in DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES or unicode_bom(source.peek(4))
+                    path.suffix.lower() in DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES or unicode_bom(header)
                 ):
                     cache_path = (self._pdf_cache_path(pdf_cache, path, before)
                                   if pdf_cache is not None and path.suffix.lower() == ".pdf" else None)
                     extracted = cache_path
+                    checked_source = False
                     if cache_path is None or cache_path.is_symlink() or not cache_path.is_file():
                         # Stage to a private temporary file. A cache on an unavailable
                         # directory or filesystem falls back to the normal scratch corpus.
@@ -357,16 +492,30 @@ class _FileCorpus:
                                     tempfile.TemporaryDirectory(prefix="fp64-inputs-")))
                             extracted = scratch / f"{len(self.files)}.txt"
                             output = extracted.open("wb")
+                            temp_path = None
                         else:
-                            extracted = Path(output.name)
-                            cleanup.callback(extracted.unlink, missing_ok=True)
+                            temp_path = Path(output.name)
+                            extracted = temp_path
+
+                            # Bind target per-iteration; unlink(missing_ok=True) is idempotent without a shared flag.
+                            def _unlink_temp(target: Path = temp_path) -> None:
+                                with suppress(OSError):
+                                    target.unlink(missing_ok=True)
+
+                            cleanup.callback(_unlink_temp)
                         with output:
                             extract_text(path, source, output, cancel)
+                            if not cancel.is_set() and cache_path is not None and extracted.parent == cache_path.parent:
+                                # Ensure extracted text is durable on disk before publishing via hard link.
+                                output.flush()
+                                os.fsync(output.fileno())
                         if cancel.is_set():
                             return
-                        self._check_unchanged(path, before, os.fstat(source.fileno()))
-                        self._check_unchanged(path, before, path.stat())
                         if cache_path is not None and extracted.parent == cache_path.parent:
+                            # Verify source stability before publishing to the shared PDF cache.
+                            self._check_unchanged(path, before, os.fstat(source.fileno()))
+                            self._check_unchanged(path, before, path.stat())
+                            checked_source = True
                             # Publish atomically without replacing a file another run may be reading.
                             try:
                                 os.link(extracted, cache_path)
@@ -377,8 +526,14 @@ class _FileCorpus:
                                 pass
                             else:
                                 extracted = cache_path
-                    self._check_unchanged(path, before, os.fstat(source.fileno()))
-                    self._check_unchanged(path, before, path.stat())
+                                # Drop the temporary hard link before statting cache_path so cleanup
+                                # on close() does not later reduce st_nlink and change st_ctime_ns.
+                                if temp_path is not None:
+                                    with suppress(OSError):
+                                        temp_path.unlink(missing_ok=True)
+                    if not checked_source:
+                        self._check_unchanged(path, before, os.fstat(source.fileno()))
+                        self._check_unchanged(path, before, path.stat())
                     assert extracted is not None
                     path, before = extracted, extracted.stat()
             self.sources.append(original)
@@ -391,7 +546,7 @@ class _FileCorpus:
                 progress(InputProgress("discovering", len(self.files), processed_bytes=self.size))
 
         # A scan summary is safe to reuse only for the exact extracted corpus from one PDF.
-        if len(self.files) == 1 and len(self.sources) == 1 and pdf_cache is not None:
+        if len(self.files) == 1 and self.sources[0][0].suffix.lower() == ".pdf" and pdf_cache is not None:
             source_path, source_stat = self.sources[0]
             expected_pdf_text = self._pdf_cache_path(pdf_cache, source_path, source_stat)
             if self.files[0][0] == expected_pdf_text:
@@ -399,7 +554,12 @@ class _FileCorpus:
 
     def cached_scan_split(self, window: int) -> int | None:
         """Reuse a prior UTF-8 scan for a large, unchanged, cached single-PDF corpus."""
-        if self.scan_cache_path is None or self.size <= 10 * window:
+        if (
+            self.scan_cache_path is None
+            or self.scan_cache_path.is_symlink()
+            or not self.scan_cache_path.is_file()
+            or self.size <= 10 * window
+        ):
             return None
         try:
             metadata = json.loads(self.scan_cache_path.read_text(encoding="utf-8"))
@@ -408,7 +568,9 @@ class _FileCorpus:
                 return None
             cached_split = int(metadata["split"])
             if (
-                metadata.get("version") == 1
+                metadata.get("version") == 2
+                # The context window changes which newline offsets are eligible.
+                and metadata.get("window") == window
                 and metadata.get("size") == current.st_size == self.size
                 and metadata.get("inode") == current.st_ino
                 and metadata.get("mtime_ns") == current.st_mtime_ns
@@ -426,7 +588,8 @@ class _FileCorpus:
             return
         path, current = self.files[0]
         metadata = {
-            "version": 1,
+            "version": 2,
+            "window": window,
             "size": current.st_size,
             "inode": current.st_ino,
             "mtime_ns": current.st_mtime_ns,
@@ -470,14 +633,17 @@ class _FileCorpus:
         return data
 
     def _open(self, index: int) -> BinaryIO:
-        if self._data is None or index != self._index:
-            if self._data is not None:
-                self._data.close()
-                self._data = None
-            path, before = self.files[index]
-            self._data = self._open_checked(path, before)
-            self._index = index
-        return self._data
+        data = self._open_files.get(index)
+        if data is not None:
+            self._open_files.move_to_end(index)
+            return data
+        if len(self._open_files) >= self._max_open_files:
+            _, evicted = self._open_files.popitem(last=False)
+            evicted.close()
+        path, before = self.files[index]
+        data = self._open_checked(path, before)
+        self._open_files[index] = data
+        return data
 
     def seek(self, position: int) -> None:
         self.position = position
@@ -485,6 +651,11 @@ class _FileCorpus:
     def file_at(self, position: int) -> Path:
         # A separator belongs to the preceding file for UTF-8 error reporting.
         return self.sources[bisect_right(self.starts, position) - 1][0]
+
+    def next_file_start(self, position: int) -> int:
+        """Return the next source boundary, including the newline after the current source."""
+        index = bisect_right(self.starts, position)
+        return self.starts[index] if index < len(self.starts) else self.size
 
     def read(self, size: int) -> bytes:
         end = min(self.position + size, self.size)
@@ -521,9 +692,10 @@ class _FileCorpus:
 
     def close(self) -> None:
         try:
-            if self._data is not None:
-                self._data.close()
-                self._data = None
+            while self._open_files:
+                _, handle = self._open_files.popitem(last=False)
+                with suppress(OSError):
+                    handle.close()
         finally:
             self._cleanup.close()
 
@@ -570,7 +742,8 @@ def _write_ita2_stream(data: BinaryIO | _FileCorpus, size: int, output: BinaryIO
                 path = f" Affected file: {data.file_at(offset + exc.start)}" if isinstance(data, _FileCorpus) else ""
                 raise ValueError(f"Save the input as UTF-8 plain text and try again.{path}") from exc
             has_content = has_content or bool(chunk.strip())
-            ids, figures = tokenizer.encode_chunk(chunk, figures, replace_with_question=raw)
+            # Match the training IDs obtained from a pre-generated binary corpus.
+            ids, figures = tokenizer.encode_chunk(chunk, figures, replace_with_question=True)
             encoded = bytes(ids)
             output.write(encoded.translate(_IDS_TO_ITA2) if raw else encoded)
             progress(scanned)
@@ -627,11 +800,17 @@ def _write_tp4_stream(data: BinaryIO | _FileCorpus, size: int, output: BinaryIO,
         # Preserve CRLF handling across chunk boundaries, including one-byte reads.
         decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), translate=True)
         while scanned < end:
-            offset = scanned
+            # A chunk contains text from a single input so unsupported characters can
+            # be attributed correctly without converting character offsets to byte offsets.
+            boundary = data.next_file_start(scanned) if isinstance(data, _FileCorpus) else end
+            offset = scanned - len(decoder.getstate()[0])
+            raw = read(min(DATA_CHUNK_BYTES, end - scanned, boundary - scanned))
             try:
-                text = decoder.decode(read(min(DATA_CHUNK_BYTES, end - scanned)), final=scanned == end)
+                text = decoder.decode(raw, final=scanned == end)
                 writer.write_codes(encode_codes(text))
             except ValueError as exc:
+                if isinstance(exc, UnicodeDecodeError):
+                    offset += exc.start
                 path = f" Affected file: {data.file_at(offset)}" if isinstance(data, _FileCorpus) else ""
                 raise ValueError(f"{exc}{path}") from exc
             has_content = has_content or bool(text.strip())
@@ -653,8 +832,146 @@ def _write_tp4_stream(data: BinaryIO | _FileCorpus, size: int, output: BinaryIO,
     return writer.count, writer.finish()
 
 
+def _sync_corpus_directory(directory: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            # Some mounted filesystems do not support syncing directory entries.
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def _lock_corpus_publication(directory: Path) -> Iterator[None]:
+    if os.name == "nt":
+        import msvcrt
+
+        # Windows cannot flock() a directory handle; coordinate via a lock file in that directory.
+        lock_path = directory / ".fp64-publication.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError as exc:
+                raise BlockingIOError(errno.EAGAIN, "Another corpus update is active", directory) from exc
+            yield
+        finally:
+            if locked:
+                with suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            os.close(fd)
+        return
+    import fcntl
+
+    # Replacing a corpus changes its inode. The directory remains stable and
+    # also coordinates publication when a destination does not exist yet.
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BlockingIOError(exc.errno, "Another corpus update is active", directory) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _corpus_publication_locks(destination: Path, target: Path, *, append: bool) -> Iterator[None]:
+    """Lock the publication directory (and resolved target directory for appends) in canonical order."""
+    candidates = [destination.parent.resolve()]
+    if append and target.parent.is_dir():
+        # Appending through a symlink mutates target and its journal in target.parent while
+        # replacement locks destination.parent; lock both in canonical order to prevent deadlocks.
+        candidates.append(target.parent)
+    unique: dict[tuple[int, int], Path] = {}
+    for directory in candidates:
+        info = directory.stat()
+        unique.setdefault((info.st_dev, info.st_ino), directory)
+    with ExitStack() as stack:
+        for directory in sorted(unique.values(), key=str):
+            stack.enter_context(_lock_corpus_publication(directory))
+        yield
+
+
+def _append_prefix_digest(output: BinaryIO, size: int) -> str:
+    # Check the original tail before truncating a recovered file.
+    tail_size = min(size, 4096)
+    output.seek(size - tail_size)
+    return hashlib.sha256(output.read(tail_size)).hexdigest()
+
+
+def _save_append_journal(journal: Path, output: BinaryIO, original: os.stat_result, added: int) -> None:
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=journal.parent, mode="w", encoding="utf-8", delete=False) as data:
+            temporary = Path(data.name)
+            json.dump({"version": 1, "device": original.st_dev, "inode": original.st_ino,
+                       "size": original.st_size, "limit": original.st_size + added,
+                       "tail": _append_prefix_digest(output, original.st_size)}, data)
+            data.flush()
+            os.fsync(data.fileno())
+        temporary.replace(journal)
+        _sync_corpus_directory(journal.parent)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _recover_corpus_append(journal: Path, output: BinaryIO, current: os.stat_result) -> None:
+    if not os.path.lexists(journal):
+        return
+    try:
+        if journal.is_symlink() or not journal.is_file():
+            raise ValueError("Expected a regular journal file")
+        entry = json.loads(journal.read_text(encoding="utf-8"))
+        size = entry["size"]
+        if (entry["version"] != 1 or (entry["device"], entry["inode"]) != (current.st_dev, current.st_ino)
+                or type(size) is not int or not 0 <= size <= current.st_size <= entry["limit"]
+                or entry["tail"] != _append_prefix_digest(output, size)):
+            raise ValueError("Corpus identity or contents changed")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ValueError(f"Cannot recover the interrupted append recorded in {journal}. {exc}") from exc
+    output.truncate(size)
+    os.fsync(output.fileno())
+    journal.unlink()
+    _sync_corpus_directory(journal.parent)
+
+
+def _validate_append_destination(output: BinaryIO, destination: Path, size: int, suffix: str,
+                                 cancel: Event, report: Callable[[int], None]) -> None:
+    decoder = None if suffix == ITA2_SUFFIX else codecs.getincrementaldecoder("utf-8")()
+    scanned = 0
+    # Stream-validation also catches truncated UTF-8 at EOF, before adding any bytes.
+    while scanned < size:
+        if cancel.is_set():
+            raise CancelledError
+        chunk = output.read(min(DATA_CHUNK_BYTES, size - scanned))
+        if not chunk:
+            raise ValueError(f"The corpus changed during validation: {destination}")
+        scanned += len(chunk)
+        if decoder is None:
+            if max(chunk) >= 32:
+                raise ValueError(f"Invalid ITA2 data in {destination}. Expected one code (0–31) per byte.")
+        else:
+            try:
+                decoder.decode(chunk, final=scanned == size)
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Choose an existing UTF-8 corpus to append to: {destination}") from exc
+        report(scanned)
+
+
 def _append_corpus(staged: Path, destination: Path, corpus: _FileCorpus, written: int,
-                   cancel: Event, progress: Callable[[InputProgress], None], *, suffix: str) -> int:
+                   cancel: Event, progress: Callable[[InputProgress], None], *, suffix: str,
+                   tp4_token_count: int | None, tp4_cache: Path) -> int:
     if not destination.is_file():
         raise ValueError("Choose an existing corpus file to append to.")
 
@@ -677,37 +994,75 @@ def _append_corpus(staged: Path, destination: Path, corpus: _FileCorpus, written
             fcntl.flock(output.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         original = os.fstat(output.fileno())
+        if not os.path.samestat(original, destination.stat()):
+            raise ValueError(f"The corpus changed before the append: {destination}")
         if any(os.path.samestat(original, source) for _, source in corpus.sources):
             raise ValueError("Choose a corpus destination outside the input files.")
-        if suffix not in BINARY_CORPUS_SUFFIXES and unicode_bom(output.read(4)):
-            raise ValueError("Choose an existing UTF-8 corpus to append to.")
-        output.seek(0, os.SEEK_END)
+        journal = _append_journal_path(destination.resolve())
+        _recover_corpus_append(journal, output, original)
+        original = os.fstat(output.fileno())
+        output.seek(0)
+
+        def report_validated(count: int) -> None:
+            if cancel.is_set():
+                raise CancelledError
+            progress(InputProgress("validating", len(corpus.files), destination, count, original.st_size))
+
+        report_validated(0)
         # New exports start in Letters mode. LF is valid in either mode, so reset
         # after the separator without scanning the existing binary corpus for shifts.
+        index = None
         separator = b""
-        if suffix == TOKI_PONA_SUFFIX:
+        if tp4_token_count is not None:
+            index = cached_tp4_index(output, destination, original, DATA_CHUNK_BYTES,
+                                     cache_dir=tp4_cache, report=report_validated)
             # A separate newline frame keeps the preceding frame and its padding intact.
-            output.seek(0)
-            for _ in iter_tp4_codes(output.read, original.st_size, DATA_CHUNK_BYTES):
-                if cancel.is_set():
-                    raise CancelledError
             frame = io.BytesIO()
             writer = TP4Writer(frame)
             writer.write_codes(encode_codes("\n"))
             writer.finish()
             separator = frame.getvalue()
-        elif original.st_size:
-            separator = bytes([2, ITA2_LETTERS_SHIFT]) if suffix == ITA2_SUFFIX else b"\n"
+        else:
+            _validate_append_destination(output, destination, original.st_size, suffix, cancel, report_validated)
+            if original.st_size:
+                separator = bytes([2, ITA2_LETTERS_SHIFT]) if suffix == ITA2_SUFFIX else b"\n"
+        corpus._check_unchanged(destination, original, destination.stat())
         total = len(separator) + written
         progress(InputProgress("appending", len(corpus.files), destination, 0, total))
         if cancel.is_set():
             raise CancelledError
+        # Publish rollback metadata before mutating the destination. A killed process
+        # cannot execute the exception handler, so the next append can recover under lock.
+        _save_append_journal(journal, output, original, total)
+        output.seek(original.st_size)
         appended = 0
         try:
             while appended < total:
                 chunk = separator if appended < len(separator) else additions.read(DATA_CHUNK_BYTES)
-                if not chunk or output.write(chunk) != len(chunk):
+                if not chunk:
                     raise OSError(f"Could not finish writing to {destination}.")
+                # Raw FileIO (with O_NONBLOCK) may return short writes, None, or BlockingIOError;
+                # loop over a memoryview slice until the full chunk is written.
+                with memoryview(chunk) as view:
+                    offset = 0
+                    blocked = 0
+                    while offset < len(view):
+                        if cancel.is_set():
+                            raise CancelledError
+                        try:
+                            written_now = output.write(view[offset:])
+                        except BlockingIOError:
+                            written_now = None
+                        if written_now is None:
+                            blocked += 1
+                            if blocked > 16:
+                                raise OSError(f"Could not finish writing to {destination}.")
+                            time.sleep(0.001)
+                            continue
+                        if written_now <= 0:
+                            raise OSError(f"Could not finish writing to {destination}.")
+                        blocked = 0
+                        offset += written_now
                 appended += len(chunk)
                 progress(InputProgress("appending", len(corpus.files), destination, appended, total))
                 if cancel.is_set():
@@ -717,10 +1072,24 @@ def _append_corpus(staged: Path, destination: Path, corpus: _FileCorpus, written
                 raise ValueError(f"The corpus was replaced during the append: {destination}")
             if cancel.is_set():
                 raise CancelledError
+            journal.unlink()
         except BaseException:
             # Discard only this append on cancellation or write errors, including partial writes.
             output.truncate(original.st_size)
+            os.fsync(output.fileno())
+            journal.unlink(missing_ok=True)
+            _sync_corpus_directory(journal.parent)
             raise
+        try:
+            _sync_corpus_directory(journal.parent)
+        except OSError:
+            # The data is durable and the journal has been removed. Report commit
+            # consistently so a retry after a cleanup error cannot duplicate data.
+            LOGGER.warning("Could not synchronize the committed corpus directory %s", journal.parent, exc_info=True)
+        if index is not None and tp4_token_count is not None:
+            # The staged additions and separator were encoded as complete frames.
+            save_tp4_index(destination, os.fstat(output.fileno()),
+                           index.with_appended_frames((2, tp4_token_count)), tp4_cache)
     return appended
 
 
@@ -737,11 +1106,13 @@ def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
         raise ValueError("Choose a text extension for a UTF-8 corpus.")
     if append and binary_suffix is None and suffix != ".txt":
         raise ValueError("Choose a UTF-8 .txt corpus to append to.")
-    with closing(_FileCorpus(paths, cancel, pdf_cache=pdf_cache, progress=progress)) as corpus:
+    target = destination.resolve()
+    if not append:
+        _check_append_complete(target)
+    tp4_cache = pdf_cache.parent / ".tp4-index-cache"
+    with closing(_FileCorpus(paths, cancel, pdf_cache=pdf_cache, progress=progress, destination=target)) as corpus:
         if cancel.is_set():
             raise CancelledError
-        if destination.resolve() in {path.resolve() for path, _ in corpus.sources}:
-            raise ValueError("Choose a corpus destination outside the input files.")
         _require_matching_corpus(corpus, suffix)
 
         def report(processed: int) -> None:
@@ -751,10 +1122,11 @@ def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
         # Stage beside the destination so cancellation and validation errors preserve existing files.
         with tempfile.TemporaryDirectory(prefix=".fp64-corpus-", dir=destination.parent) as scratch:
             staged = Path(scratch) / "corpus.tmp"
+            tp4_token_count = None
             with staged.open("wb") as output:
                 report(0)
                 if suffix == TOKI_PONA_SUFFIX:
-                    _, written = _write_tp4_stream(corpus, corpus.size, output, cancel, report)
+                    tp4_token_count, written = _write_tp4_stream(corpus, corpus.size, output, cancel, report)
                 elif suffix == ITA2_SUFFIX:
                     written = _write_ita2_stream(corpus, corpus.size, output, cancel, report, raw=True)
                 else:
@@ -776,14 +1148,35 @@ def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
                     if not has_text:
                         raise ValueError("Choose inputs that contain some text.")
                     written = output.tell()
+                if not append:
+                    # Flush and fsync the staged file before atomic replacement.
+                    output.flush()
+                    os.fsync(output.fileno())
             corpus.validate(cancel)
             if cancel.is_set():
                 raise CancelledError
-            if append:
-                written = _append_corpus(staged, destination, corpus, written, cancel, progress, suffix=suffix)
-            else:
-                staged.replace(destination)
-        return InputProgress("complete", len(corpus.files), destination, written, written)
+            # Lock destination.parent for atomic replacement, plus target.parent when appending
+            # through a symlink so replacement and append cannot race on the resolved file.
+            with _corpus_publication_locks(destination, target, append=append):
+                if target != destination.resolve():
+                    raise ValueError(f"The corpus destination changed: {destination}")
+                if append:
+                    written = _append_corpus(staged, destination, corpus, written, cancel, progress, suffix=suffix,
+                                             tp4_token_count=tp4_token_count, tp4_cache=tp4_cache)
+                else:
+                    _check_append_complete(target)
+                    snapshot = staged.stat() if tp4_token_count is not None else None
+                    staged.replace(destination)
+                    _sync_corpus_directory(destination.parent)
+                    if snapshot is not None and tp4_token_count is not None:
+                        with suppress(OSError):
+                            current = destination.stat()
+                            # Skip the cache if a concurrent writer replaced this file.
+                            if os.path.samestat(snapshot, current) and snapshot.st_mtime_ns == current.st_mtime_ns:
+                                save_tp4_index(destination, current,
+                                               TP4Index().with_appended_frames((tp4_token_count,)), tp4_cache)
+        return InputProgress("complete", len(corpus.files), destination, written, written,
+                             sources=tuple(path for path, _ in corpus.sources))
 
 
 def _read_windows(data: BinaryIO | _FileCorpus | TP4TokenReader, token_offset: int,
@@ -799,18 +1192,43 @@ def _read_windows(data: BinaryIO | _FileCorpus | TP4TokenReader, token_offset: i
     return batch
 
 
+def validation_window_starts(start: int, stop: int, window: int) -> np.ndarray:
+    """Spread non-overlapping validation windows across a held-out range."""
+    count = min(16, (stop - start) // window)
+    if not count:
+        return np.empty(0, dtype=np.int64)
+    # Use integer offsets so very large corpora keep exact window boundaries.
+    span = stop - start - window
+    denominator = max(1, count - 1)
+    return np.array([start + i * span // denominator for i in range(count)], dtype=np.int64)
+
+
 class TrainingStudio:
     def __init__(self, output_dir: Path):
         self.output_dir = output_dir
         self.lock = Lock()
         self.run: Run | None = None
         self.worker: Thread | None = None
+        self._cached_model: tuple[Path, tuple[int, ...], FP64MoETransformer] | None = None
 
-    def snapshot(self) -> dict | None:
+    def snapshot(self, since_step: int | None = None) -> dict | None:
+        if since_step is not None and (isinstance(since_step, bool) or not isinstance(since_step, int)):
+            raise TypeError("since_step must be an integer or None.")
         with self.lock:
             run = self.run
             if run is None:
                 return None
+            if since_step is None or since_step < 0:
+                history = run.history.copy()
+            elif not run.history or run.history[-1]["step"] <= since_step:
+                history = []
+            elif since_step == 0:
+                history = run.history.copy()
+            elif since_step <= len(run.history) and run.history[since_step - 1]["step"] == since_step:
+                # Common case: contiguous 1-based steps allow an O(delta) tail slice.
+                history = run.history[since_step:]
+            else:
+                history = [entry for entry in run.history if entry["step"] > since_step]
             durations = run.stage_seconds.copy()
             if run.active_stage is not None:
                 stage, started = run.active_stage
@@ -821,10 +1239,14 @@ class TrainingStudio:
                 "id": run.id,
                 "status": run.status,
                 "settings": run.summary,
-                "history": run.history.copy(),
+                "history": history,
                 "scanned_bytes": run.scanned_bytes,
-                "input_progress": vars(run.input_progress) | {
-                    "path": str(run.input_progress.path) if run.input_progress.path else None
+                "input_progress": {
+                    "stage": run.input_progress.stage,
+                    "files": run.input_progress.files,
+                    "path": str(run.input_progress.path) if run.input_progress.path else None,
+                    "processed_bytes": run.input_progress.processed_bytes,
+                    "total_bytes": run.input_progress.total_bytes,
                 } if run.input_progress else None,
                 "elapsed": run.elapsed if run.elapsed is not None else time.monotonic() - run.started_at,
                 "checkpoint": str(run.checkpoint) if run.checkpoint else None,
@@ -834,6 +1256,12 @@ class TrainingStudio:
     def start(self, settings: TrainingSettings) -> dict:
         dataset: bytes | tuple[Path, ...]
         byte_count = None
+        if settings.validation_path is not None:
+            path = settings.validation_path.expanduser().resolve()
+            suffix, label = CORPUS_FORMATS[settings.tokenizer]
+            if path.suffix.lower() not in {".txt", suffix} or not path.is_file():
+                raise ValueError(f"Choose an existing UTF-8 text or {label} ({suffix}) validation corpus.")
+            settings = settings.model_copy(update={"validation_path": path})
         if settings.source == "file":
             # Keep accepting the original single-file setting used by pipe clients.
             legacy = (settings.file_path,) if settings.file_path is not None else ()
@@ -866,16 +1294,26 @@ class TrainingStudio:
             if byte_count > MAX_DATA_BYTES:
                 raise ValueError("Paste 2 MiB of text or less, or add files in Input Data.")
             if settings.tokenizer == "byte":
-                _check_dataset_size(byte_count, settings.context + 1)
+                _check_dataset_size(byte_count, settings.context + 1,
+                                    separate_validation=settings.validation_path is not None)
 
         with self.lock:
             if self.run and self.run.status in ACTIVE:
                 raise ValueError("Training is already running.")
-            summary = settings.model_dump(exclude={"text", "file_path", "input_paths"})
+            previous_worker = self.worker
+        if previous_worker is not None and previous_worker.is_alive():
+            # Ensure the previous worker has fully exited before starting a new run.
+            previous_worker.join()
+        with self.lock:
+            if self.run and self.run.status in ACTIVE:
+                raise ValueError("Training is already running.")
+            summary = settings.model_dump(exclude={"text", "file_path", "input_paths", "validation_path"})
+            summary["separate_validation"] = settings.validation_path is not None
             if byte_count is not None:
                 summary["dataset_bytes"] = byte_count
             run = Run(id=uuid.uuid4().hex, summary=summary)
             self.run = run
+            self._cached_model = None
             self.worker = Thread(target=self._train, args=(run, settings, dataset), name="fp64-training")
             self.worker.start()
         return {"id": run.id}
@@ -917,7 +1355,8 @@ class TrainingStudio:
                 run.stage_seconds[stage] = run.stage_seconds.get(stage, 0.0) + duration
                 run.active_stage = None
 
-    def _scan_dataset(self, data: BinaryIO | _FileCorpus, size: int, window: int, run: Run) -> int | None:
+    def _scan_dataset(self, data: BinaryIO | _FileCorpus, size: int, window: int, run: Run,
+                      *, report_progress: bool = True) -> int | None:
         # Find the nearest eligible newline while validating UTF-8 in a single bounded pass.
         split = min(size * 9 // 10, size - window)
         tolerance = size // 20
@@ -950,8 +1389,9 @@ class TrainingStudio:
                             candidate = scanned + index + 1
                             nearest = min(nearest, (abs(candidate - split), candidate))
                 scanned += len(chunk)
-                with self.lock:
-                    run.scanned_bytes = scanned
+                if report_progress:
+                    with self.lock:
+                        run.scanned_bytes = scanned
         except UnicodeDecodeError as exc:
             path = f" Affected file: {data.file_at(scanned - pending + exc.start)}" if isinstance(data, _FileCorpus) else ""
             raise ValueError(f"Save the training file as UTF-8 plain text and try again.{path}") from exc
@@ -966,6 +1406,23 @@ class TrainingStudio:
         if isinstance(data, _FileCorpus):
             allowed = {"ita2": ITA2_SUFFIX, "toki-pona": TOKI_PONA_SUFFIX}.get(settings.tokenizer, "")
             _require_matching_corpus(data, allowed)
+            if settings.tokenizer == "toki-pona" and len(data.sources) == 1:
+                path, snapshot = data.sources[0]
+                if path.suffix.lower() == TOKI_PONA_SUFFIX:
+                    source = data._open(0)
+                    try:
+                        with self._time_stage(run, "scan"):
+                            index = cached_tp4_index(
+                                source, path, snapshot, DATA_CHUNK_BYTES,
+                                cache_dir=self.output_dir / ".tp4-index-cache",
+                                report=lambda scanned: self._report_scan(run, scanned),
+                            )
+                    except CancelledError:
+                        return None
+                    except ValueError as exc:
+                        raise ValueError(f"{exc} Affected file: {path}") from exc
+                    data.validate(run.cancel)
+                    return self._fit_encoded(run, settings, TP4TokenReader(source, index), index.count)
         if settings.tokenizer != "byte":
             # Keep the corpus on disk. TP4 windows unpack only the bytes needed
             # by the batch, even when a window starts on a low nibble.
@@ -975,16 +1432,12 @@ class TrainingStudio:
                         token_count = self._encode_ita2_corpus(data, size, tokens, run)
                     else:
                         token_count = self._encode_corpus(data, size, tokens, run, "toki-pona")
-                if token_count is None or run.cancel.is_set():
+                if token_count is None:
                     return None
-                if token_count < 2 * window:
-                    label = "TP4" if settings.tokenizer == "toki-pona" else "ITA2"
-                    raise ValueError(f"Add text or reduce context. This context needs at least {2 * window} {label} tokens.")
-                split = min(token_count * 9 // 10, token_count - window)
                 source = TP4TokenReader(tokens, token_count) if settings.tokenizer == "toki-pona" else tokens
-                return self._fit_windows(run, settings, source, token_count, split, token_offset=0)
+                return self._fit_encoded(run, settings, source, token_count)
 
-        _check_dataset_size(size, window)
+        _check_dataset_size(size, window, separate_validation=settings.validation_path is not None)
         with self._time_stage(run, "scan"):
             if cached_split is None:
                 split = self._scan_dataset(data, size, window, run)
@@ -1000,6 +1453,24 @@ class TrainingStudio:
 
         return self._fit_windows(run, settings, data, size, split, token_offset=4)
 
+    def _fit_encoded(self, run: Run, settings: TrainingSettings, source: BinaryIO | TP4TokenReader,
+                     token_count: int) -> FP64MoETransformer | None:
+        if run.cancel.is_set():
+            return None
+        window = settings.context + 1
+        minimum = window if settings.validation_path is not None else 2 * window
+        if token_count < minimum:
+            label = "TP4" if settings.tokenizer == "toki-pona" else "ITA2"
+            raise ValueError(f"Add text or reduce context. This context needs at least {minimum} {label} tokens.")
+        split = min(token_count * 9 // 10, token_count - window)
+        return self._fit_windows(run, settings, source, token_count, split, token_offset=0)
+
+    def _report_scan(self, run: Run, scanned: int) -> None:
+        if run.cancel.is_set():
+            raise CancelledError
+        with self.lock:
+            run.scanned_bytes = scanned
+
     def _encode_ita2_corpus(self, data: BinaryIO | _FileCorpus, size: int,
                            tokens: BinaryIO, run: Run) -> int | None:
         return self._encode_corpus(data, size, tokens, run, "ita2")
@@ -1007,8 +1478,7 @@ class TrainingStudio:
     def _encode_corpus(self, data: BinaryIO | _FileCorpus, size: int, tokens: BinaryIO,
                        run: Run, tokenizer: TokenizerName) -> int | None:
         def report(scanned: int) -> None:
-            with self.lock:
-                run.scanned_bytes = scanned
+            self._report_scan(run, scanned)
 
         try:
             if tokenizer == "toki-pona":
@@ -1017,6 +1487,46 @@ class TrainingStudio:
             return _write_ita2_stream(data, size, tokens, run.cancel, report)
         except CancelledError:
             return None
+
+    def _read_validation_file(self, run: Run, path: Path, tokenizer: TokenizerName,
+                              window: int) -> tuple[np.ndarray, int]:
+        def check_cancel(_: int) -> None:
+            if run.cancel.is_set():
+                raise CancelledError
+
+        with ExitStack() as stack:
+            corpus = stack.enter_context(closing(_FileCorpus((path,), run.cancel)))
+            check_cancel(0)
+            size = corpus.size
+            source = corpus
+            token_offset = 4
+            if tokenizer == "byte":
+                if size < window:
+                    raise ValueError(f"The validation corpus needs at least {window} tokens for the selected context.")
+                if self._scan_dataset(corpus, size, window, run, report_progress=False) is None:
+                    raise CancelledError
+            elif path.suffix.lower() == TOKI_PONA_SUFFIX:
+                _, snapshot = corpus.sources[0]
+                packed = corpus._open(0)
+                index = cached_tp4_index(packed, path, snapshot, DATA_CHUNK_BYTES, report=check_cancel,
+                                         cache_dir=self.output_dir / ".tp4-index-cache")
+                source, size, token_offset = TP4TokenReader(packed, index), index.count, 0
+            else:
+                tokens = stack.enter_context(tempfile.TemporaryFile())
+                if tokenizer == "ita2":
+                    size = _write_ita2_stream(corpus, size, tokens, run.cancel, check_cancel)
+                    source = tokens
+                else:
+                    size, _ = _write_tp4_stream(corpus, size, tokens, run.cancel, check_cancel)
+                    source = TP4TokenReader(tokens, size)
+                token_offset = 0
+            starts = validation_window_starts(0, size, window)
+            if not starts.size:
+                raise ValueError(f"The validation corpus needs at least {window} tokens for the selected context.")
+            windows = _read_windows(source, token_offset, starts, window)
+            corpus.validate(run.cancel)
+            check_cancel(0)
+            return windows, size
 
     def _fit_windows(self, run: Run, settings: TrainingSettings, data: BinaryIO | _FileCorpus | TP4TokenReader,
                      size: int, split: int, *, token_offset: int) -> FP64MoETransformer | None:
@@ -1039,51 +1549,118 @@ class TrainingStudio:
         config.max_seq_len = max(config.max_seq_len, settings.context)
         config.tokenizer = settings.tokenizer
         rng = np.random.default_rng(settings.seed)
-        last_start = size - split - window
-        # Integer spacing preserves offsets even in very large files.
-        intervals = min(3, last_start)
-        denominator = max(1, intervals)
-        validation_starts = np.array(
-            [split + i * last_start // denominator for i in range(intervals + 1)], dtype=np.int64
-        )
-        held_out = _read_windows(data, token_offset, validation_starts, window)
+        if settings.validation_path is None:
+            validation_size = size - split
+            validation_starts = validation_window_starts(split, size, window)
+            held_out = _read_windows(data, token_offset, validation_starts, window)
+        else:
+            split = size
+            try:
+                with self._time_stage(run, "scan"):
+                    held_out, validation_size = self._read_validation_file(
+                        run, settings.validation_path, settings.tokenizer, window
+                    )
+            except CancelledError:
+                return None
         with self._time_stage(run, "setup"):
+            device_trainer = None
+            use_torch = False
+            if settings.training_backend == "torch":
+                if settings.precision != "fp32":
+                    raise ValueError("Resident PyTorch training requires Precision set to fp32.")
+                use_torch = True
+            elif settings.training_backend == "auto" and settings.precision == "fp32":
+                torch_info = _probe_torch_runtime()
+                if torch_info["available"] and torch_info["cuda_available"] and settings.torch_device.strip().lower() != "cpu":
+                    use_torch = True
+
             model = FP64MoETransformer(config)
-            optimizer = FP64AdamW(model.named_parameters(), lr=settings.learning_rate)
+            if use_torch:
+                try:
+                    from .torch_training import FP32DeviceTrainer
+                except ImportError as exc:
+                    raise ValueError("Install PyTorch (pip install -e '.[cuda-training]') to use resident PyTorch training.") from exc
+                try:
+                    device_trainer = FP32DeviceTrainer(
+                        model,
+                        lr=settings.learning_rate,
+                        devices=settings.torch_device or "auto",
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    raise ValueError(f"Could not initialize PyTorch device training: {exc}") from exc
+                optimizer = None
+                active_backend = "torch"
+            else:
+                optimizer = FP64AdamW(model.named_parameters(), lr=settings.learning_rate)
+                active_backend = "numpy"
 
         with self.lock:
             unit = "bytes" if settings.tokenizer == "byte" else "tokens"
             run.summary = dict(run.summary, parameters=model.parameter_count(),
-                               **{f"training_{unit}": split, f"validation_{unit}": size - split})
+                               validation_windows=len(held_out),
+                               active_training_backend=active_backend,
+                               **{f"training_{unit}": split, f"validation_{unit}": validation_size})
             if not run.cancel.is_set():
                 run.status = "training"
 
         interval = settings.validation_interval or max(1, settings.steps // 20)
         # Space saves across the run and cap interim snapshots at four.
         checkpoint_interval = math.ceil(settings.steps / 5)
-        for step in range(1, settings.steps + 1):
-            if run.cancel.is_set():
-                break
-            with self._time_stage(run, "train"):
-                started = time.monotonic()
-                starts = rng.integers(0, split - window + 1, size=settings.batch_size)
-                batch = _read_windows(data, token_offset, starts, window)
-                result = train_step(model, optimizer, batch[:, :-1], batch[:, 1:])
-                speed = settings.batch_size * settings.context / max(time.monotonic() - started, 1e-9)
-            val_loss = None
-            if not run.cancel.is_set() and (step == 1 or step % interval == 0 or step == settings.steps):
-                with self._time_stage(run, "validation"):
-                    predictions = model.forward(held_out[:, :-1]).logits
-                    val_loss, _ = cross_entropy_loss(
-                        predictions.reshape(-1, config.vocab_size), held_out[:, 1:]
-                    )
-            if not math.isfinite(result.ce_loss) or (val_loss is not None and not math.isfinite(val_loss)):
-                raise ValueError("Loss became non-finite. Lower the learning rate and try again.")
-            with self.lock:
-                run.history.append({"step": step, "loss": result.ce_loss,
-                                    "validation": val_loss, "tokens_per_second": speed})
-            if step < settings.steps and step % checkpoint_interval == 0 and not run.cancel.is_set():
-                self._save_checkpoint(run, settings, model, step=step)
+        try:
+            for step in range(1, settings.steps + 1):
+                if run.cancel.is_set():
+                    break
+                with self._time_stage(run, "train"):
+                    started = time.monotonic()
+                    starts = rng.integers(0, split - window + 1, size=settings.batch_size)
+                    batch = _read_windows(data, token_offset, starts, window)
+                    if device_trainer is not None:
+                        result = device_trainer.step(batch[:, :-1], batch[:, 1:])
+                    else:
+                        assert optimizer is not None
+                        result = train_step(model, optimizer, batch[:, :-1], batch[:, 1:])
+                    speed = settings.batch_size * settings.context / max(time.monotonic() - started, 1e-9)
+                val_loss = None
+                if not run.cancel.is_set() and (step == 1 or step % interval == 0 or step == settings.steps):
+                    with self._time_stage(run, "validation"):
+                        loss_sum = 0.0
+                        # Score one excerpt at a time to bound dense attention memory.
+                        for start in range(len(held_out)):
+                            if run.cancel.is_set():
+                                break
+                            val_batch = held_out[start:start + 1]
+                            if device_trainer is not None:
+                                batch_loss = device_trainer.validation_loss(val_batch[:, :-1], val_batch[:, 1:])
+                            else:
+                                predictions = model.forward(val_batch[:, :-1]).logits
+                                batch_loss, _ = cross_entropy_loss(
+                                    predictions.reshape(-1, config.vocab_size), val_batch[:, 1:]
+                                )
+                            loss_sum += len(val_batch) * batch_loss
+                        # Skip recording a partial validation average if stopped mid-loop.
+                        if not run.cancel.is_set():
+                            val_loss = loss_sum / len(held_out)
+                if not math.isfinite(result.ce_loss) or (val_loss is not None and not math.isfinite(val_loss)):
+                    raise ValueError("Loss became non-finite. Lower the learning rate and try again.")
+                with self.lock:
+                    run.history.append({
+                        "step": step,
+                        "loss": result.ce_loss,
+                        "aux_loss": result.aux_loss,
+                        "z_loss": result.z_loss,
+                        "grad_norm": result.grad_norm,
+                        "validation": val_loss,
+                        "tokens_per_second": speed,
+                    })
+                if step < settings.steps and step % checkpoint_interval == 0 and not run.cancel.is_set():
+                    if device_trainer is not None:
+                        device_trainer.copy_weights_to_host()
+                    self._save_checkpoint(run, settings, model, step=step)
+            if device_trainer is not None and not run.cancel.is_set():
+                device_trainer.copy_weights_to_host()
+        finally:
+            if device_trainer is not None:
+                device_trainer.close()
         return model
 
     def _fit_files(self, run: Run, settings: TrainingSettings, paths: tuple[Path, ...]) -> FP64MoETransformer | None:
@@ -1097,6 +1674,10 @@ class TrainingStudio:
             with closing(corpus) as data:
                 if run.cancel.is_set():
                     return None
+                if settings.validation_path is not None:
+                    validation_stat = settings.validation_path.stat()
+                    if any(os.path.samestat(validation_stat, info) for _, info in data.sources):
+                        raise ValueError("Choose a validation corpus outside the training inputs.")
                 with self.lock:
                     run.summary = dict(run.summary, dataset_bytes=data.size)
                 cached_split = data.cached_scan_split(settings.context + 1) if settings.tokenizer == "byte" else None
@@ -1154,30 +1735,408 @@ class TrainingStudio:
                 message = "Training stopped unexpectedly. Try a new run with the starter settings."
             self._finish(run, "failed", error=message)
 
+    @staticmethod
+    def _checkpoint_signature(checkpoint: Path) -> tuple[int, ...]:
+        weights = checkpoint / "weights_fp64.npz"
+        target = weights if weights.exists() else checkpoint
+        st = target.stat()
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
     def generate(self, request: SampleRequest) -> dict:
         with self.lock:
             run = self.run
             if run is None or run.id != request.run_id or run.checkpoint is None:
                 raise ValueError("Complete a training run before trying a prompt.")
             checkpoint = run.checkpoint
+            cached = self._cached_model
         if not request.prompt.strip():
             raise ValueError("Enter a prompt with some text.")
         try:
-            model = FP64MoETransformer.load_checkpoint(checkpoint)
+            signature = self._checkpoint_signature(checkpoint)
+            if cached is not None and cached[0] == checkpoint and cached[1] == signature:
+                model = cached[2]
+            else:
+                model = FP64MoETransformer.load_checkpoint(checkpoint)
+                with self.lock:
+                    if self.run is not None and self.run.id == request.run_id and self.run.checkpoint == checkpoint:
+                        self._cached_model = (checkpoint, signature, model)
         except OSError as exc:
             raise ValueError("The saved checkpoint could not be opened.") from exc
-        tokenizer = create_tokenizer(model.config.tokenizer, model.config.vocab_size)
-        prompt = tokenizer.encode(request.prompt)
-        if len(prompt) + 80 > model.config.max_seq_len:
-            raise ValueError("Shorten the prompt to leave room for a continuation.")
-        generated, _ = autoregressive_generate(model, prompt, max_new_tokens=80, temperature=0.7,
-                                                top_k=16, seed=42, eos_token_id=tokenizer.eos_token_id)
-        return {"text": tokenizer.decoder(prompt)(generated)}
+
+        draft = None
+        if request.use_speculative and request.draft_checkpoint is not None:
+            try:
+                draft = FP64MoETransformer.load_checkpoint(request.draft_checkpoint)
+            except OSError as exc:
+                raise ValueError("The selected draft checkpoint could not be opened.") from exc
+
+        return generate_from_models(
+            model,
+            request.prompt,
+            draft=draft,
+            use_speculative=request.use_speculative,
+            max_new_tokens=request.max_new_tokens,
+            temperature=request.temperature,
+            top_k=request.top_k,
+            top_p=request.top_p,
+            draft_steps=request.draft_steps,
+            adaptive_draft_steps=request.adaptive_draft_steps,
+            seed=request.seed,
+        )
+
+
+def decode_corpus_preview(
+    path: Path,
+    tokenizer_name: str | None = None,
+    *,
+    max_bytes: int = 128 * 1024,
+) -> tuple[str, bool]:
+    """Decode a bounded UTF-8 preview of a .tp4, .ita2, or .txt corpus file."""
+    resolved = path.expanduser().resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError(f"Choose an existing corpus file. Cannot use {path}.")
+    _check_append_complete(resolved)
+
+    suffix = resolved.suffix.lower()
+    if tokenizer_name is None:
+        if suffix == TOKI_PONA_SUFFIX:
+            encoding = "toki-pona"
+        elif suffix == ITA2_SUFFIX:
+            encoding = "ita2"
+        else:
+            encoding = "byte"
+    else:
+        encoding = tokenizer_name
+
+    chunks: list[str] = []
+    collected_bytes = 0
+    truncated = False
+    with resolved.open("rb") as source:
+        if encoding == "toki-pona":
+            decode = TokiPonaTokenizer().decoder()
+            file_size = os.fstat(source.fileno()).st_size
+            for codes in iter_tp4_codes(source.read, file_size, DATA_CHUNK_BYTES):
+                piece = decode(codes)
+                encoded_len = len(piece.encode("utf-8"))
+                if collected_bytes + encoded_len > max_bytes:
+                    remaining = max(0, max_bytes - collected_bytes)
+                    chunks.append(piece.encode("utf-8")[:remaining].decode("utf-8", errors="ignore"))
+                    truncated = True
+                    break
+                chunks.append(piece)
+                collected_bytes += encoded_len
+        elif encoding == "ita2":
+            decode = ITA2Tokenizer().decoder()
+            while raw := source.read(DATA_CHUNK_BYTES):
+                if max(raw) >= 32:
+                    raise ValueError(f"Invalid ITA2 data in {resolved}. Expected one code (0–31) per byte.")
+                token_ids = raw.translate(_ITA2_TO_IDS)
+                piece = decode(token_ids)
+                encoded_len = len(piece.encode("utf-8"))
+                if collected_bytes + encoded_len > max_bytes:
+                    remaining = max(0, max_bytes - collected_bytes)
+                    chunks.append(piece.encode("utf-8")[:remaining].decode("utf-8", errors="ignore"))
+                    truncated = True
+                    break
+                chunks.append(piece)
+                collected_bytes += encoded_len
+        else:
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            while collected_bytes < max_bytes:
+                raw = source.read(min(DATA_CHUNK_BYTES, max_bytes - collected_bytes))
+                if not raw:
+                    break
+                chunks.append(decoder.decode(raw, final=False))
+                collected_bytes += len(raw)
+            if collected_bytes >= max_bytes and source.read(1):
+                truncated = True
+            else:
+                chunks.append(decoder.decode(b"", final=True))
+    return "".join(chunks), truncated
+
+
+def unpack_corpus(
+    source: Path,
+    destination: Path,
+    cancel: Event,
+    *,
+    tokenizer_name: str | None = None,
+) -> int:
+    """Decode a .tp4 or .ita2 corpus atomically to a UTF-8 text file."""
+    src = source.expanduser().resolve(strict=True)
+    dst = destination.expanduser().resolve()
+    if src == dst:
+        raise ValueError("Choose a destination different from the source corpus.")
+    _check_append_complete(src)
+    suffix = src.suffix.lower()
+    encoding = tokenizer_name or (
+        "toki-pona" if suffix == TOKI_PONA_SUFFIX else "ita2" if suffix == ITA2_SUFFIX else "byte"
+    )
+    if encoding not in ("toki-pona", "ita2"):
+        raise ValueError("Choose a .tp4 or .ita2 corpus to decode.")
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=dst.parent,
+            prefix=f".{dst.stem}-",
+            suffix=".tmp",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as out:
+            tmp_path = Path(out.name)
+            with src.open("rb") as handle:
+                if encoding == "toki-pona":
+                    decode = TokiPonaTokenizer().decoder()
+                    size = os.fstat(handle.fileno()).st_size
+                    for codes in iter_tp4_codes(handle.read, size, DATA_CHUNK_BYTES):
+                        if cancel.is_set():
+                            raise CancelledError
+                        piece = decode(codes)
+                        out.write(piece)
+                        written += len(piece.encode("utf-8"))
+                else:
+                    decode = ITA2Tokenizer().decoder()
+                    while raw := handle.read(DATA_CHUNK_BYTES):
+                        if cancel.is_set():
+                            raise CancelledError
+                        if max(raw) >= 32:
+                            raise ValueError(f"Invalid ITA2 data in {src}. Expected one code (0–31) per byte.")
+                        piece = decode(raw.translate(_ITA2_TO_IDS))
+                        out.write(piece)
+                        written += len(piece.encode("utf-8"))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+    return written
+
+
+def load_studio_models(
+    target_ckpt: str | Path | None = None,
+    draft_ckpt: str | Path | None = None,
+    *,
+    preset: str = "tiny",
+    precision: Precision | None = None,
+    tokenizer: TokenizerName | None = None,
+) -> tuple[FP64MoETransformer, FP64MoETransformer]:
+    """Load or construct matching target and draft models for Studio inference and benchmarking."""
+    vocab_size = create_tokenizer(tokenizer).vocab_size if tokenizer is not None else 512
+    if target_ckpt:
+        target = FP64MoETransformer.load_checkpoint(target_ckpt, precision=precision)
+        if tokenizer is not None and tokenizer != target.config.tokenizer:
+            raise ValueError("The requested tokenizer differs from the target checkpoint.")
+    else:
+        t_cfg = (
+            ModelConfig.small_target(vocab_size=vocab_size)
+            if preset == "small"
+            else ModelConfig.tiny_target(vocab_size=vocab_size)
+        )
+        t_cfg = replace(
+            t_cfg,
+            precision=precision or t_cfg.precision,
+            tokenizer=tokenizer or t_cfg.tokenizer,
+        )
+        target = FP64MoETransformer(t_cfg)
+
+    if draft_ckpt:
+        draft = FP64MoETransformer.load_checkpoint(draft_ckpt, precision=precision)
+        if draft.config.vocab_size != target.config.vocab_size or draft.config.tokenizer != target.config.tokenizer:
+            raise ValueError("Draft checkpoint vocabulary and tokenizer must match the target model.")
+    else:
+        d_cfg = (
+            ModelConfig.small_draft(vocab_size=target.config.vocab_size)
+            if preset == "small"
+            else ModelConfig.tiny_draft(vocab_size=target.config.vocab_size)
+        )
+        d_cfg = replace(
+            d_cfg,
+            precision=precision or target.config.precision,
+            tokenizer=target.config.tokenizer,
+            max_seq_len=target.config.max_seq_len,
+        )
+        draft = FP64MoETransformer(d_cfg)
+    return target, draft
+
+
+def generate_from_models(
+    target: FP64MoETransformer,
+    prompt_text: str,
+    *,
+    draft: FP64MoETransformer | None = None,
+    use_speculative: bool = False,
+    max_new_tokens: int = 80,
+    temperature: float = 0.7,
+    top_k: int = 16,
+    top_p: float = 1.0,
+    draft_steps: int = 4,
+    adaptive_draft_steps: bool = True,
+    seed: int | None = 42,
+) -> dict:
+    """Generate continuation text with optional speculative decoding and return stats."""
+    if not prompt_text.strip():
+        raise ValueError("Enter a prompt with some text.")
+    tokenizer = create_tokenizer(target.config.tokenizer, target.config.vocab_size)
+    prompt = tokenizer.encode(prompt_text)
+    if len(prompt) + max_new_tokens > target.config.max_seq_len:
+        raise ValueError("Shorten the prompt or lower max tokens to fit the model context.")
+
+    if use_speculative:
+        if draft is None:
+            raise ValueError("Choose a draft checkpoint to run speculative decoding.")
+        if draft.config.vocab_size != target.config.vocab_size or draft.config.tokenizer != target.config.tokenizer:
+            raise ValueError("Draft checkpoint vocabulary and tokenizer must match the target model.")
+        spec_cfg = SpeculativeConfig(
+            draft_steps=draft_steps,
+            max_draft_steps=max(8, draft_steps),
+            adaptive_draft_steps=adaptive_draft_steps,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            seed=seed,
+        )
+        generated, stats = SpeculativeDecoder(target, draft).generate(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            config=spec_cfg,
+            eos_token_id=tokenizer.eos_token_id,
+        )
+    else:
+        generated, stats = autoregressive_generate(
+            target,
+            prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            seed=seed,
+            eos_token_id=tokenizer.eos_token_id,
+        )
+    return {
+        "text": tokenizer.decoder(prompt)(generated, final=True),
+        "stats": stats.to_dict() if stats is not None else None,
+        "used_speculative": bool(use_speculative and draft is not None),
+    }
+
+
+def run_speculative_benchmark(
+    *,
+    target_ckpt: str | Path | None = None,
+    draft_ckpt: str | Path | None = None,
+    preset: str = "tiny",
+    precision: Precision | None = None,
+    tokenizer: TokenizerName | None = None,
+    prompt: str | None = None,
+    max_tokens: int = 32,
+    draft_steps: int = 4,
+    adaptive_draft_steps: bool = True,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    seed: int | None = 42,
+) -> dict:
+    """Compare speculative decoding against autoregressive decoding and return a JSON report."""
+    target, draft = load_studio_models(
+        target_ckpt, draft_ckpt, preset=preset, precision=precision, tokenizer=tokenizer
+    )
+    tok = create_tokenizer(target.config.tokenizer, target.config.vocab_size)
+    default_prompt = (
+        TOKI_PONA_PROMPT if tok.name == "toki-pona" else "FP64 precision enables exact MoE routing:"
+    )
+    chosen_prompt = default_prompt if not prompt or not prompt.strip() else prompt
+    prompt_ids = tok.encode(chosen_prompt)
+    if len(prompt_ids) + max_tokens > target.config.max_seq_len:
+        raise ValueError("Shorten the prompt or reduce max tokens to fit the model context.")
+
+    spec_cfg = SpeculativeConfig(
+        draft_steps=draft_steps,
+        max_draft_steps=max(8, draft_steps),
+        adaptive_draft_steps=adaptive_draft_steps,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        seed=seed,
+    )
+    decoder = SpeculativeDecoder(target, draft)
+    spec_tokens, spec_stats = decoder.generate(
+        prompt_ids,
+        max_new_tokens=max_tokens,
+        config=spec_cfg,
+        eos_token_id=tok.eos_token_id,
+    )
+    base_tokens, base_stats = autoregressive_generate(
+        target,
+        prompt_ids,
+        max_new_tokens=max_tokens,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        eos_token_id=tok.eos_token_id,
+        seed=seed,
+    )
+    decode_out = tok.decoder(prompt_ids)
+    spec_text = decode_out(spec_tokens, final=True)
+    return {
+        "target_precision": target.config.precision,
+        "draft_precision": draft.config.precision,
+        "tokenizer": target.config.tokenizer,
+        "target_model": target.config.name,
+        "draft_model": draft.config.name,
+        "prompt": chosen_prompt,
+        "max_tokens": max_tokens,
+        "draft_steps": draft_steps,
+        "adaptive_draft_steps": adaptive_draft_steps,
+        "temperature": temperature,
+        "exact_greedy_match": (spec_tokens == base_tokens) if temperature == 0.0 else None,
+        "speedup": (
+            base_stats.total_time_s / spec_stats.total_time_s
+            if spec_stats.total_time_s > 0.0
+            else 0.0
+        ),
+        "speculative": spec_stats.to_dict(),
+        "autoregressive": base_stats.to_dict(),
+        "generated_text": spec_text,
+        "backend": backend_info(),
+    }
+
+
+def _pipe_error_response(request_id, exc: BaseException) -> dict:
+    if isinstance(exc, ValidationError):
+        issue = exc.errors(include_input=False)[0]
+        field = str(issue["loc"][-1]) if issue["loc"] else "Settings"
+        return {"id": request_id, "error": f"{field.replace('_', ' ').capitalize()}: {issue['msg']}"}
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return {"id": request_id, "error": str(exc)}
+    LOGGER.exception("Training Studio command failed")
+    return {"id": request_id, "error": "The training worker could not finish that action."}
 
 
 def serve_pipes(output_dir: Path) -> None:
     """Read one JSON request per line. Closing stdin stops the current run."""
     studio = TrainingStudio(output_dir.expanduser().resolve())
+    stdout_lock = Lock()
+    # Bound concurrent generation workers so request bursts cannot exhaust RAM.
+    generate_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fp64-pipe-generate")
+
+    def send(response: dict) -> None:
+        # The native app reads stdout as a protocol. Diagnostics go to stderr.
+        with stdout_lock:
+            print(json.dumps(response, allow_nan=False), flush=True)
+
+    def run_generate(request_id, sample_request: SampleRequest) -> None:
+        try:
+            response = {"id": request_id, "result": studio.generate(sample_request)}
+        except BaseException as exc:
+            response = _pipe_error_response(request_id, exc)
+        send(response)
+
     try:
         for line in sys.stdin:
             request_id = None
@@ -1196,30 +2155,29 @@ def serve_pipes(output_dir: Path) -> None:
                         "output_dir": str(studio.output_dir),
                     }
                 elif command == "snapshot":
-                    result = studio.snapshot()
+                    if payload is not None and not isinstance(payload, dict):
+                        raise TypeError("Snapshot payload must be an object or null.")
+                    since_step = payload.get("since_step") if payload else None
+                    result = studio.snapshot(since_step=since_step)
                 elif command == "start":
                     result = studio.start(TrainingSettings.model_validate(payload))
                 elif command == "stop":
                     studio.stop(payload["run_id"])
                     result = None
                 elif command == "generate":
-                    result = studio.generate(SampleRequest.model_validate(payload))
+                    # Run generation off the pipe loop so snapshot/stop/details stay responsive.
+                    sample_request = SampleRequest.model_validate(payload)
+                    generate_pool.submit(run_generate, request_id, sample_request)
+                    continue
                 else:
                     raise ValueError("Unknown training command.")
                 response = {"id": request_id, "result": result}
-            except ValidationError as exc:
-                issue = exc.errors(include_input=False)[0]
-                field = str(issue["loc"][-1]) if issue["loc"] else "Settings"
-                response = {"id": request_id, "error": f"{field.replace('_', ' ').capitalize()}: {issue['msg']}"}
-            except (ValueError, KeyError, TypeError) as exc:
-                response = {"id": request_id, "error": str(exc)}
-            except Exception:
-                LOGGER.exception("Training Studio command failed")
-                response = {"id": request_id, "error": "The training worker could not finish that action."}
-            # The native app reads stdout as a protocol. Diagnostics go to stderr.
-            print(json.dumps(response, allow_nan=False), flush=True)
+            except Exception as exc:
+                response = _pipe_error_response(request_id, exc)
+            send(response)
     finally:
         studio.shutdown()
+        generate_pool.shutdown(wait=True)
 
 
 if __name__ == "__main__":

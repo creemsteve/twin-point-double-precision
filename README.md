@@ -43,7 +43,9 @@ fp64-moe serve --host 0.0.0.0 --port 8000 --preset tiny
 
 Upload [`train_and_benchmark.ipynb`](notebooks/train_and_benchmark.ipynb) through **File → Upload notebook** in Google Colab. To use an L4 or another NVIDIA GPU, select it under **Runtime → Change runtime type**. The install cell defaults to `auto` and verifies CUDA/cuBLAS matrix products when it detects a GPU. Select `cuda` to require the GPU or `cpu` to use NumPy. FP64 remains the default precision.
 
-Run the cells in order to train a target and draft model, compare decoding latency and throughput across draft depths, and export both checkpoints and a JSON report. The report records the training and decoding matrix backends. Model parameters, KV caches, and optimizer state stay in system RAM, and packed INT4 training runs on the CPU. Use the forms to change training settings, supply a UTF-8 text file, or benchmark another prompt with the same trained weights.
+The install cell fetches a single Git snapshot. Enter a full Git commit SHA for reproducibility or set `source_path` to an uploaded and extracted source tree. Restart the runtime before changing the source revision. Resident FP32 training requires a source tree containing `src/fp64_moe/torch_training.py` and CUDA-enabled PyTorch 2.5 or newer. The FP32 form defaults to `auto`, which uses cuBLAS matrix products if the resident trainer is unavailable or its weights and optimizer state exceed free GPU memory. Select `resident` to require the PyTorch path or `matrix-only` to keep model state in system RAM.
+
+The training cell estimates RAM before allocating either model. It reads uploaded TP4 windows directly from the packed file and maps a temporary token file for other inputs. Studio and Colab follow the same corpus tokenization rules, including preserving UTF-8 bytes in byte mode and approximating unsupported ITA2 characters as `?`. Set `validation_corpus_path` to use a separate corpus while training on all supplied training data. With no separate file, a positive validation interval holds out the tail of the supplied corpus or uses a separate passage for the demo. Validation scores up to 16 non-overlapping windows one at a time. The benchmark displays prefill, decoding, and end-to-end latency, checks each continuation against the same greedy reference, and lets you choose the decoding matrix backend independently of training. The export ZIP includes both checkpoints and a JSON report with source provenance, the selected backends, training throughput, and peak PyTorch GPU allocation when measured.
 
 ## Model Precision
 
@@ -114,9 +116,9 @@ fp64-moe train-gui
 In Training Studio, select **Direct corpus** and choose `corpus.tp4`. Studio sets
 **Text encoding** to **toki-pona**. Set **Precision** to **int4** to train in that
 precision. Through **Input Data**, Studio can mix TP4 files with Toki Pona text, export or append
-TP4 corpora, and train on its built-in Toki Pona sample. Training windows read
-the packed corpus by token offset. Text encoding and model precision can also be
-selected independently.
+TP4 corpora, and train on its built-in Toki Pona sample. When a single TP4 file
+is the training input, Studio indexes its frames and reads token windows directly
+from the original packed file. Text encoding and model precision can also be selected independently.
 
 ```bash
 fp64-moe serve --target-ckpt /path/to/studio/checkpoint
@@ -169,11 +171,15 @@ Select a GPU runtime with CUDA and cuBLAS shared libraries. Twin Point checks th
 # Adjust the path if the libraries are installed elsewhere.
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export FP64_MOE_CUDA_DEVICE=0
+# Or enable multiple GPUs for data/batch-parallel cuBLAS products:
+# export FP64_MOE_CUDA_DEVICES=0,1   # or "all"
 fp64-moe info
 fp64-moe benchmark --preset tiny --precision fp32
+# Or select GPUs directly on the CLI:
+# fp64-moe benchmark --preset tiny --cuda-devices 0,1
 ```
 
-`cuda_device` is indexed after `CUDA_VISIBLE_DEVICES`. The backend also tries CUDA 11 for older hardware such as the Tesla K80 with CUDA 11.4 and the R470 driver. It loads the installed libraries directly and works without `nvcc` or a Python GPU package. [NVIDIA R470 release notes](https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-470-82-00/index.html)
+`cuda_device` and `cuda_devices` are indexed after `CUDA_VISIBLE_DEVICES`. When multiple CUDA devices are configured via `FP64_MOE_CUDA_DEVICES` or `--cuda-devices`, `MultiCudaGemm` splits batched and large matrix products concurrently across GPUs (controlled by `FP64_MOE_CUDA_SPLIT_MIN_FLOPS`, default `1000000`). For resident FP32 PyTorch training, `FP32DeviceTrainer` supports multi-GPU data parallelism via `devices="auto"` or `devices=["cuda:0", "cuda:1"]`, as well as `torch.distributed` (`torchrun`) process groups. The backend also tries CUDA 11 for older hardware such as the Tesla K80 with CUDA 11.4 and the R470 driver. It loads the installed libraries directly and works without `nvcc` or a Python GPU package. [NVIDIA R470 release notes](https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-470-82-00/index.html)
 
 ### Google Cloud TPUs
 
@@ -190,7 +196,7 @@ The backend requests JAX's highest FP32 matrix-product precision on TPU. When bo
 
 ### Check the active backend
 
-`fp64-moe info` and the server's `/health` report `cuda_device` and `tpu_device`. An initialization failure appears in `cuda_error` or `tpu_error` and execution continues using the available backend. Set `FP64_MOE_DISABLE_NATIVE=1` to force NumPy.
+`fp64-moe info` and the server's `/health` report `cuda_device`, `cuda_devices`, and `tpu_device`. An initialization failure appears in `cuda_error` or `tpu_error` and execution continues using the available backend. Set `FP64_MOE_DISABLE_NATIVE=1` to force NumPy.
 
 Both accelerators handle projection, attention, and gradient matrix products. Parameters, KV caches, optimizer state, and speculative sampling live on the host. Each matrix product transfers its inputs and output, which can outweigh the compute gain on small workloads.
 
@@ -229,11 +235,13 @@ The cross-platform desktop studio is written in Python and uses Tk's native widg
 Open the **Benchmarks** tab to evaluate QuAC or TriviaQA. Choose a labeled dataset and either a predictions file or a checkpoint folder. A checkpoint saved during the current Studio session is also available through **Use latest training checkpoint**. The tab starts with a limit of five QuAC dialogues or TriviaQA examples. Clear the limit to evaluate the full split. Reports and generated answers are saved automatically in the selected checkpoint folder; the export buttons can also save copies elsewhere.
 
 1. **Training data.** Use the built-in harbor story, paste up to 2 MiB of text, select **Direct corpus** to pick a single existing `.txt`, `.ita2`, or `.tp4` corpus, or open **Input Data** to add files and folders. Studio remembers the direct corpus path and sets **Text encoding** when you choose the file. Folders include supported files in their subfolders. The list is saved between launches, and removing an entry removes only its reference. Select **Use for training** to train on the combined corpus. Keep the source files available and unchanged until the run ends. **Pre-generate corpus** exports a UTF-8 `.txt` file in byte mode, a binary `.ita2` file in ITA2 mode, or a packed `.tp4` file in Toki Pona mode. The ITA2 file stores one 5-bit ITA2 code per byte (values 0–31), starts in Letters mode, and approximates characters when possible (for example, `é` becomes `E` and `—` becomes `-`). It uses `?` for characters without a supported approximation. Use **Direct corpus** to train from its codes, or add it through **Input Data** and select ITA2 to combine it with text files or other `.ita2` files.
-2. **Model settings.** Choose Practice (189,504 parameters), Tiny (2,889,344 parameters), Small, Small Draft, Medium, Large, or Custom. The picker shows total and active parameters, layer count, and expert routing for each preset, plus suggested CPU core and RAM requirements. These RAM estimates include FP64 model and optimizer state with room for training scratch space; actual needs vary with context length and batch size. A GPU is optional. Custom lets you set model width, layer count, routed expert count, and experts selected per token; its parameter and hardware details update with your choices. Adjust training steps, context length, batch size, learning rate, and seed as needed.
-3. **Train.** Watch loss, throughput, and time spent importing, scanning, setting up the model, training, and validating. Leave **Validate every N steps** blank for automatic validation, or set a step interval. Studio always validates on the first and final steps of a completed run. For longer runs, try increasing **Excerpts per step** and compare training throughput and memory use.
+2. **Model settings.** Choose Practice (189,504 parameters), Tiny (2,889,344 parameters), Small, Small Draft, Medium, Large, or Custom. The picker shows total and active parameters, layer count, and expert routing for each preset, plus suggested CPU core and RAM requirements. The RAM estimate includes model and optimizer state, training scratch space, and attention workspace based on the current context length and batch size. For long contexts, the NumPy training path processes attention in query blocks and recomputes their probabilities during backward to reduce peak memory. Packed INT4 training keeps the full query axis to preserve quantization. A GPU is optional. Custom lets you set model width, layer count, routed expert count, and experts selected per token. Adjust training steps, context length, batch size, learning rate, and seed as needed.
+3. **Train.** Watch loss, throughput, and time spent importing, scanning, setting up the model, training, and validating. Use **Validation corpus…** to select a separate file outside the training inputs. It uses the selected text encoding. With no separate file, Studio holds out the tail of the training corpus. It evaluates up to 16 evenly spaced, non-overlapping windows. Leave **Validate every N steps** blank for automatic validation, or set a step interval. Studio always validates on the first and final steps of a completed run.
 4. **Results.** Completed checkpoints are saved locally, and the studio can generate a continuation from a prompt.
 
-To extend an existing corpus, select the new files or folders in **Input Data**, then choose **Append to corpus…**. Pick an existing UTF-8 `.txt` file in byte mode, a binary `.ita2` file in ITA2 mode, or a packed `.tp4` file in Toki Pona mode. Studio writes the selected sources to the end of that file in place.
+To extend an existing corpus, select the new files or folders in **Input Data**, then choose **Append to corpus…**. Pick an existing UTF-8 `.txt` file in byte mode, a binary `.ita2` file in ITA2 mode, or a packed `.tp4` file in Toki Pona mode. Studio validates the destination before writing in place. If Studio exits during an append, retry the append to recover the destination before adding the selected sources.
+
+Recursive input discovery skips the selected corpus destination and recognized Twin Point caches, checkpoint configs, and benchmark outputs. After generating or appending a corpus, **View corpus sources…** shows the resolved source paths in write order and lets you copy the list.
 
 Studio imports these training sources locally.
 

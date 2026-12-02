@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+import codecs
+import functools
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Literal, Protocol, get_args
 from unicodedata import category, normalize
 
 from .toki_pona import DIRECT, ESCAPE, PUNCTUATION, TOKI_PONA_VOCAB_SIZE, encode_codes
@@ -22,6 +24,10 @@ class SpecialTokens:
     bos_id: int | None = 1
     eos_id: int | None = 2
     unk_id: int | None = 3
+
+
+class DecoderCallable(Protocol):
+    def __call__(self, token_ids: Sequence[int], *, final: bool = False) -> str: ...
 
 
 class Tokenizer:
@@ -44,11 +50,22 @@ class Tokenizer:
     def encode(self, text: str, add_bos: bool = True, add_eos: bool = False) -> list[int]:
         raise NotImplementedError
 
-    def decoder(self, prompt_ids: Iterable[int] = ()) -> Callable[[list[int]], str]:
+    def decoder(
+        self,
+        prompt_ids: Iterable[int] = (),
+        *,
+        skip_special_tokens: bool = True,
+    ) -> DecoderCallable:
         """Create a decoder for the continuation of one prompt."""
-        return self.decode
+        del prompt_ids
 
-    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+        def _decode(token_ids: Sequence[int], *, final: bool = False) -> str:
+            del final
+            return self.decode(list(token_ids), skip_special_tokens=skip_special_tokens)
+
+        return _decode
+
+    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = True) -> str:
         raise NotImplementedError
 
 
@@ -56,6 +73,8 @@ class ByteTokenizer(Tokenizer):
     """Deterministic UTF-8 byte-level tokenizer with zero external dependencies."""
 
     name = "byte"
+    _SPECIAL_NAMES = ("<pad>", "<bos>", "<eos>", "<unk>")
+    _BYTE_TOKEN_IDS = tuple(range(4, 260))
 
     def __init__(self, vocab_size: int = 512) -> None:
         if vocab_size < 260:
@@ -64,38 +83,76 @@ class ByteTokenizer(Tokenizer):
         self._byte_offset = 4
 
     def encode(self, text: str, add_bos: bool = True, add_eos: bool = False) -> list[int]:
-        tokens = self.encode_bytes(text.encode("utf-8", errors="replace"))
-        if add_bos:
-            tokens.insert(0, self.special.bos_id)
+        tokens = [self.special.bos_id] if add_bos else []
+        tokens.extend(self.encode_bytes(text.encode("utf-8", errors="replace")))
         if add_eos:
             tokens.append(self.special.eos_id)
         return tokens
 
     def encode_bytes(self, data: bytes) -> list[int]:
         """Encode a byte window, which may start or end inside a UTF-8 character."""
-        return [self._byte_offset + byte for byte in data]
+        table = self._BYTE_TOKEN_IDS
+        return [table[byte] for byte in data]
 
-    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+    def _decode_tokens(
+        self,
+        token_ids: Sequence[int],
+        dec: codecs.IncrementalDecoder,
+        skip_special_tokens: bool,
+        *,
+        final: bool = False,
+    ) -> str:
+        out: list[str] = []
         raw = bytearray()
+        special_names = self._SPECIAL_NAMES
+
+        def flush_raw(*, is_final: bool = False) -> None:
+            if raw:
+                # codecs.IncrementalDecoder accepts bytearray directly without copying to bytes.
+                out.append(dec.decode(raw, final=False))
+                raw.clear()
+            if is_final:
+                # Flush incomplete trailing UTF-8 bytes before non-byte tokens or end of stream.
+                flushed = dec.decode(b"", final=True)
+                if flushed:
+                    out.append(flushed)
+
         for tid in token_ids:
-            if tid < self._byte_offset:
+            if 0 <= tid < self._byte_offset:
+                # Always flush UTF-8 state at special-token boundaries so incomplete
+                # bytes before <eos>/<pad> cannot glue onto bytes after them.
+                flush_raw(is_final=True)
                 if not skip_special_tokens:
-                    if tid == self.special.bos_id:
-                        raw.extend(b"<bos>")
-                    elif tid == self.special.eos_id:
-                        raw.extend(b"<eos>")
-                    elif tid == self.special.pad_id:
-                        raw.extend(b"<pad>")
-                    else:
-                        raw.extend(b"<unk>")
+                    out.append(special_names[tid])
                 continue
             byte_val = tid - self._byte_offset
             if 0 <= byte_val < 256:
                 raw.append(byte_val)
             else:
-                # Reserved extended token id; emit placeholder symbol
-                raw.extend(f"<{tid}>".encode("ascii"))
-        return raw.decode("utf-8", errors="replace")
+                # Reserved extended or negative token ID; flush UTF-8 state before placeholder.
+                flush_raw(is_final=True)
+                out.append(f"<{tid}>")
+        flush_raw(is_final=final)
+        return "".join(out)
+
+    def decoder(
+        self,
+        prompt_ids: Iterable[int] = (),
+        *,
+        skip_special_tokens: bool = True,
+    ) -> DecoderCallable:
+        """Create a stateful incremental UTF-8 decoder for streaming chunks."""
+        del prompt_ids
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+
+        def _decode(token_ids: Sequence[int], *, final: bool = False) -> str:
+            return self._decode_tokens(token_ids, dec, skip_special_tokens, final=final)
+
+        return _decode
+
+    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        return self._decode_tokens(token_ids, dec, skip_special_tokens, final=True)
 
 
 # ITU-T S.1, Table 1. The first transmitted bit is the low bit.
@@ -125,6 +182,7 @@ _ITA2_APPROXIMATIONS = {
 }
 
 
+@functools.lru_cache(maxsize=2048)
 def _approximate_ita2(char: str) -> str | None:
     upper = char.upper()
     if upper in _ITA2_CHARACTERS:
@@ -156,37 +214,54 @@ class ITA2Tokenizer(Tokenizer):
     _letters = _offset + ITA2_LETTERS_SHIFT
     _figures = _offset + ITA2_FIGURES_SHIFT
 
-    def encode_chunk(self, text: str, figures: bool = False, *,
-                     replace_with_question: bool = False) -> tuple[list[int], bool]:
-        """Encode a text chunk and return the shift state for the next chunk."""
-        tokens = []
+    def _encode_into(
+        self,
+        text: str,
+        tokens: list[int],
+        figures: bool = False,
+        *,
+        replace_with_question: bool = False,
+    ) -> bool:
+        """Append encoded ITA2 tokens into `tokens` and return the final shift state."""
+        # Hoist map tables outside the per-character loop to avoid repeated indexing.
+        letters_map, figures_map = _ITA2_MAPS
+        current_map = figures_map if figures else letters_map
+        offset = self._offset
+        unk_id = self.special.unk_id
         for char in text:
             approximation = _approximate_ita2(char)
             if approximation is None:
                 if not replace_with_question:
-                    tokens.append(self.special.unk_id)
+                    tokens.append(unk_id)
                     continue
                 # Binary ITA2 has no equivalent of the model's unknown token.
                 approximation = "?"
             for symbol in approximation:
-                code = _ITA2_MAPS[figures].get(symbol)
+                code = current_map.get(symbol)
                 if code is None:
                     figures = not figures
+                    current_map = figures_map if figures else letters_map
                     tokens.append(self._figures if figures else self._letters)
-                    code = _ITA2_MAPS[figures][symbol]
-                tokens.append(self._offset + code)
+                    code = current_map[symbol]
+                tokens.append(offset + code)
+        return figures
+
+    def encode_chunk(self, text: str, figures: bool = False, *,
+                     replace_with_question: bool = False) -> tuple[list[int], bool]:
+        """Encode a text chunk and return the shift state for the next chunk."""
+        tokens: list[int] = []
+        figures = self._encode_into(text, tokens, figures, replace_with_question=replace_with_question)
         return tokens, figures
 
     def encode(self, text: str, add_bos: bool = True, add_eos: bool = False) -> list[int]:
-        tokens, _ = self.encode_chunk(text)
-        if add_bos:
-            tokens.insert(0, self.bos_token_id)
+        tokens = [self.bos_token_id] if add_bos else []
+        self._encode_into(text, tokens)
         if add_eos:
             tokens.append(self.eos_token_id)
         return tokens
 
     def decoder(self, prompt_ids: Iterable[int] = (), *,
-                skip_special_tokens: bool = True) -> Callable[[list[int]], str]:
+                skip_special_tokens: bool = True) -> DecoderCallable:
         figures = False
         # Seed continuation decoding with the shift left by the prompt.
         for token in prompt_ids:
@@ -195,7 +270,8 @@ class ITA2Tokenizer(Tokenizer):
             elif token in (self._letters, self.bos_token_id):
                 figures = False
 
-        def decode_chunk(token_ids: list[int]) -> str:
+        def _decode(token_ids: Sequence[int], *, final: bool = False) -> str:
+            del final
             nonlocal figures
             chars = []
             for token in token_ids:
@@ -217,10 +293,10 @@ class ITA2Tokenizer(Tokenizer):
                     chars.append(f"<{token}>")
             return "".join(chars)
 
-        return decode_chunk
+        return _decode
 
-    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
-        return self.decoder(skip_special_tokens=skip_special_tokens)(token_ids)
+    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        return self.decoder(skip_special_tokens=skip_special_tokens)(token_ids, final=True)
 
 
 class TokiPonaTokenizer(Tokenizer):
@@ -239,12 +315,19 @@ class TokiPonaTokenizer(Tokenizer):
         # already contain context, and each of the 16 IDs belongs to the encoding.
         return codes or ([DIRECT.index(" ")] if add_bos else [])
 
-    def decoder(self, prompt_ids: Iterable[int] = ()) -> Callable[[list[int]], str]:
+    def decoder(
+        self,
+        prompt_ids: Iterable[int] = (),
+        *,
+        skip_special_tokens: bool = True,
+    ) -> DecoderCallable:
+        del skip_special_tokens
         escaped = False
         for code in prompt_ids:
             escaped = not escaped and code == ESCAPE
 
-        def decode_chunk(token_ids: list[int]) -> str:
+        def _decode(token_ids: Sequence[int], *, final: bool = False) -> str:
+            del final
             nonlocal escaped
             chars = []
             for code in token_ids:
@@ -259,10 +342,11 @@ class TokiPonaTokenizer(Tokenizer):
                     chars.append(DIRECT[code])
             return "".join(chars)
 
-        return decode_chunk
+        return _decode
 
-    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
-        return self.decoder()(token_ids)
+    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        del skip_special_tokens
+        return self.decoder()(token_ids, final=True)
 
 
 def create_tokenizer(name: TokenizerName, vocab_size: int | None = None) -> Tokenizer:

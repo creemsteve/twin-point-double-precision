@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock, Thread
 from time import monotonic
 from typing import BinaryIO
+
+_MAX_CONVERTER_LOG_BYTES = 64 * 1024
+_MAX_STAGE_BYTES = 256 * 1024 * 1024
 
 OFFICE_TARGETS = {
     **dict.fromkeys((".doc", ".dot", ".rtf", ".wps", ".wpd", ".pages"), "docx"),
@@ -38,30 +42,97 @@ def _run(command: list[str], cancel: Event, workspace: Path, *,
          env: dict[str, str] | None = None) -> bool:
     if cancel.is_set():
         return False
-    # File-backed logs avoid a pipe deadlock while waiting for Stop or conversion to finish.
+    # Drain output through a bounded tail buffer so noisy converters cannot fill a pipe
+    # or exhaust disk space while waiting for Stop or conversion to finish.
     deadline = monotonic() + 300
-    with tempfile.TemporaryFile() as log, subprocess.Popen(
-        command, cwd=workspace, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env,
+    tail = bytearray()
+    tail_lock = Lock()
+    with subprocess.Popen(
+        command,
+        cwd=workspace,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        # Isolate POSIX child processes in a new session so timeout/cancel kills the whole group.
+        start_new_session=(os.name == "posix"),
     ) as process:
+        def drain_output() -> None:
+            assert process.stdout is not None
+            try:
+                while chunk := process.stdout.read(8192):
+                    with tail_lock:
+                        tail.extend(chunk)
+                        if len(tail) > _MAX_CONVERTER_LOG_BYTES:
+                            del tail[:len(tail) - _MAX_CONVERTER_LOG_BYTES]
+            except (OSError, ValueError):
+                pass
+
+        drainer = Thread(target=drain_output, name="fp64-converter-log", daemon=True)
+        drainer.start()
         try:
-            while process.poll() is None:
-                if cancel.wait(0.1):
+            while True:
+                if cancel.is_set():
                     return False
-                if monotonic() >= deadline:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
                     raise ValueError("The local converter timed out.")
+                try:
+                    # Wait directly on the child so fast commands return immediately without a 100ms sleep.
+                    process.wait(timeout=min(0.1, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if cancel.is_set():
+                return False
+            drainer.join(timeout=1.0)
             if process.returncode:
-                log.seek(max(0, log.seek(0, os.SEEK_END) - 4096))
-                detail = log.read().decode("utf-8", errors="replace").strip()
+                with tail_lock:
+                    detail = bytes(tail[-4096:]).decode("utf-8", errors="replace").strip()
                 raise ValueError(detail or f"The local converter exited with code {process.returncode}.")
             return True
         finally:
+            if os.name == "posix":
+                # Always kill the whole POSIX process group so orphaned descendants cannot survive
+                # even after the direct child process exits.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    if process.poll() is None:
+                        process.kill()
             if process.poll() is None:
-                process.kill()
+                if os.name == "nt":
+                    # Terminate the Windows process tree so worker children (e.g., soffice.bin)
+                    # are not orphaned and holding workspace directory locks.
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                            timeout=5,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    if process.poll() is None:
+                        process.kill()
+                elif os.name != "posix":
+                    process.kill()
+                process.wait()
+            elif os.name == "posix":
+                process.wait()
+            drainer.join(timeout=0.5)
 
 
 def _stage(source: BinaryIO, path: Path, cancel: Event) -> None:
+    total = 0
     with path.open("wb") as output:
         while not cancel.is_set() and (chunk := source.read(1024 * 1024)):
+            total += len(chunk)
+            if total > _MAX_STAGE_BYTES:
+                raise ValueError(f"Staged input exceeds the {_MAX_STAGE_BYTES} byte limit.")
             output.write(chunk)
 
 
@@ -118,7 +189,7 @@ def ocr_pdf(source: BinaryIO, pages: int, cancel: Event) -> Iterator[str]:
             command = [tesseract, str(image), str(output.with_suffix(""))]
             try:
                 if _run(render, stop, workspace) and _run(command, stop, workspace, env=ocr_env):
-                    return output.read_text(encoding="utf-8")
+                    return output.read_text(encoding="utf-8", errors="replace")
                 return ""
             finally:
                 image.unlink(missing_ok=True)
@@ -126,22 +197,33 @@ def ocr_pdf(source: BinaryIO, pages: int, cancel: Event) -> Iterator[str]:
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fp64-ocr") as pool:
             try:
-                # Bound queued work and temporary images even if an early page is slow.
-                for first in range(1, pages + 1, workers):
-                    pending = [pool.submit(recognize, page)
-                               for page in range(first, min(first + workers, pages + 1))]
-                    for future in pending:
-                        while not cancel.is_set():
-                            try:
-                                page_text = future.result(timeout=0.1)
-                            except TimeoutError:
-                                continue
-                            break
-                        else:
-                            return
+                # Maintain a sliding window of in-flight pages while emitting results in page order.
+                in_flight: dict[Future[str], int] = {}
+                completed: dict[int, str] = {}
+                next_submit = 1
+                next_yield = 1
+                while next_yield <= pages and not cancel.is_set():
+                    # Gate submissions on both concurrency and buffered+in-flight count so a stalled
+                    # early page cannot cause unbounded memory growth from completed later pages.
+                    while (
+                        next_submit <= pages
+                        and len(in_flight) < workers
+                        and len(in_flight) + len(completed) < workers * 2
+                        and not cancel.is_set()
+                    ):
+                        in_flight[pool.submit(recognize, next_submit)] = next_submit
+                        next_submit += 1
+                    if not in_flight:
+                        break
+                    done, _ = wait(in_flight, timeout=0.1, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        page = in_flight.pop(future)
+                        completed[page] = future.result()
+                    while next_yield in completed:
                         if cancel.is_set():
                             return
-                        yield page_text
+                        yield completed.pop(next_yield)
+                        next_yield += 1
             finally:
                 stop.set()
 

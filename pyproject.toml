@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cuda-training = ["torch>=2.5"]
 tpu = ["jax[tpu]>=0.4.38"]
 columnar = ["pyarrow>=18"]
 zim = ["libzim>=4.1"]

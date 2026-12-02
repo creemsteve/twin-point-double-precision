@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 import string
 from collections import Counter
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from .model import FP64MoETransformer
-from .speculative import autoregressive_generate
+from .speculative import autoregressive_stream
 from .tokenizer import create_tokenizer
 
 Benchmark = Literal["quac", "triviaqa"]
@@ -63,7 +65,7 @@ def _quac_questions(data: dict) -> list[Question]:
 
 
 def _trivia_questions(data: dict) -> list[Question]:
-    by_id = {}
+    questions = []
     web = data.get("Domain") == "Web"
     verified = data.get("VerifiedEval", False)
     for item in data["Data"]:
@@ -79,13 +81,14 @@ def _trivia_questions(data: dict) -> list[Question]:
             if not (web and verified) or page.get("DocPartOfVerifiedEval", False)
         )
         # The official Web scorer operates on question/document pairs.
+        # Keep duplicates in the list so load_questions rejects duplicate IDs explicitly.
         if web:
             for directory, filename in documents:
                 key = f"{question_id}--{filename}"
-                by_id[key] = Question(key, item["Question"], references, evidence=((directory, filename),))
+                questions.append(Question(key, item["Question"], references, evidence=((directory, filename),)))
         else:
-            by_id[question_id] = Question(question_id, item["Question"], references, evidence=documents)
-    return list(by_id.values())
+            questions.append(Question(question_id, item["Question"], references, evidence=documents))
+    return questions
 
 
 def load_questions(path: Path, benchmark: Benchmark, limit: int | None = None) -> list[Question]:
@@ -113,6 +116,8 @@ def load_questions(path: Path, benchmark: Benchmark, limit: int | None = None) -
 def load_predictions(path: Path, benchmark: Benchmark) -> dict[str, Prediction]:
     """Read a JSON answer map or official QuAC dialogue JSONL."""
     content = path.read_text(encoding="utf-8")
+    if not content.strip():
+        raise ValueError(f"{path} is empty")
     try:
         data = json.loads(content)
     except json.JSONDecodeError:
@@ -157,6 +162,9 @@ def _normalize(answer: str, punctuation: dict[int, str | None]) -> str:
 
 def _token_f1(predicted: str, reference: str) -> float:
     left, right = predicted.split(), reference.split()
+    # Agree on 1.0 when both normalized strings normalize to zero tokens (e.g. articles/punctuation only).
+    if not left and not right:
+        return 1.0
     shared = sum((Counter(left) & Counter(right)).values())
     if not shared:
         return 0.0
@@ -178,8 +186,10 @@ def _score_triviaqa(questions: list[Question], predictions: dict[str, Prediction
             continue
         answer = _normalize(prediction.text, _TRIVIA_PUNCTUATION)
         refs = [_normalize(ref, _TRIVIA_PUNCTUATION) for ref in question.references]
-        exact += answer in refs
-        f1 += max(_token_f1(answer, ref) for ref in refs)
+        is_exact = answer in refs
+        exact += is_exact
+        # Skip token F1 when an exact normalized match already guarantees F1 == 1.0.
+        f1 += 1.0 if is_exact else max(_token_f1(answer, ref) for ref in refs)
     return {"exact_match": _percentage(exact, len(questions)), "f1": _percentage(f1, len(questions))}
 
 
@@ -191,16 +201,21 @@ def _quac_scores(question: Question, prediction: Prediction | None) -> tuple[flo
     model_scores = [0.0] * len(refs)
     if prediction is not None:
         answer = _normalize(prediction.text, _QUAC_PUNCTUATION)
-        model_scores = [_token_f1(answer, ref) for ref in refs]
+        model_scores = [1.0 if answer == ref else _token_f1(answer, ref) for ref in refs]
     if len(refs) == 1:
         return model_scores[0], 1.0
     # Score the model against the best remaining reference in each fold.
     model = sum(max(model_scores[:i] + model_scores[i + 1:]) for i in range(len(refs)))
-    human = sum(
-        max(_token_f1(ref, other) for j, other in enumerate(refs) if i != j)
-        for i, ref in enumerate(refs)
-    )
-    return model / len(refs), human / len(refs)
+    # Exploit _token_f1 symmetry so each reference pair is scored once.
+    best_other = [0.0] * len(refs)
+    for i in range(len(refs)):
+        for j in range(i + 1, len(refs)):
+            score = 1.0 if refs[i] == refs[j] else _token_f1(refs[i], refs[j])
+            if score > best_other[i]:
+                best_other[i] = score
+            if score > best_other[j]:
+                best_other[j] = score
+    return model / len(refs), sum(best_other) / len(refs)
 
 
 def _score_quac(questions: list[Question], predictions: dict[str, Prediction]) -> dict:
@@ -267,23 +282,53 @@ def score_predictions(
 
 
 def _evidence_prefix(question: Question, root: Path, byte_budget: int) -> tuple[str, bool]:
-    context = ""
+    parts: list[str] = []
+    used_bytes = 0
     for directory, filename in question.evidence:
-        separator = "\n\n" if context else ""
-        remaining = byte_budget - len((context + separator).encode("utf-8"))
+        separator = "\n\n" if parts else ""
+        sep_bytes = len(separator)
+        remaining = byte_budget - used_bytes - sep_bytes
         if remaining <= 0:
-            return context, True
-        folder = root / directory
+            return "".join(parts), True
+        # Resolve the directory too so symlinked evidence subdirectories pass containment checks.
+        folder = (root / directory).resolve()
         path = (folder / filename).resolve()
         # Filenames come from the dataset and must stay inside the evidence tree.
         if not path.is_relative_to(folder):
             raise ValueError(f"TriviaQA evidence path is outside {folder}: {filename}")
-        with path.open(encoding="utf-8") as handle:
-            data = handle.read(remaining + 1).encode("utf-8")
-        context += separator + data[:remaining].decode("utf-8", errors="ignore")
-        if len(data) > remaining:
-            return context, True
-    return context, False
+        with path.open("rb") as handle:
+            raw = handle.read(remaining + 1)
+        truncated = len(raw) > remaining
+        chunk = raw[:remaining]
+        # Use final=not truncated so a multi-byte UTF-8 sequence split at remaining is
+        # omitted cleanly instead of emitting a spurious U+FFFD replacement character.
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        piece = dec.decode(chunk, final=not truncated)
+        piece_bytes = piece.encode("utf-8")
+        if len(piece_bytes) > remaining:
+            # Invalid bytes expanded to 3-byte U+FFFD can exceed the remaining byte budget.
+            piece = piece_bytes[:remaining].decode("utf-8", errors="ignore")
+            piece_bytes = piece.encode("utf-8")
+            truncated = True
+        if separator:
+            parts.append(separator)
+            used_bytes += sep_bytes
+        parts.append(piece)
+        used_bytes += len(piece_bytes)
+        if truncated:
+            return "".join(parts), True
+    return "".join(parts), False
+
+
+def _prompt_parts(question: Question, evidence_dir: Path | None) -> tuple[str, str]:
+    if question.dialogue is not None:
+        header = "Copy an answer from the passage, or reply CANNOTANSWER.\nPassage: "
+    elif evidence_dir is not None:
+        header = "Answer the trivia question using the evidence.\nEvidence: "
+    else:
+        header = "Answer the trivia question with a short answer."
+    tail = f"\n\nQuestion: {question.text}\nAnswer:"
+    return header, tail
 
 
 def _build_prompt(
@@ -292,13 +337,7 @@ def _build_prompt(
     byte_budget: int,
     evidence_dir: Path | None,
 ) -> tuple[str, bool]:
-    if question.dialogue is not None:
-        header = "Copy an answer from the passage, or reply CANNOTANSWER.\nPassage: "
-    elif evidence_dir is not None:
-        header = "Answer the trivia question using the evidence.\nEvidence: "
-    else:
-        header = "Answer the trivia question with a short answer."
-    tail = f"\n\nQuestion: {question.text}\nAnswer:"
+    header, tail = _prompt_parts(question, evidence_dir)
     remaining = byte_budget - len((header + tail).encode("utf-8"))
     if remaining < 0:
         raise ValueError(f"Question {question.id} does not fit with the requested answer budget")
@@ -337,10 +376,9 @@ def generate_predictions(
     """Run greedy FP64 generation and count prompts with truncated input."""
     if model.config.tokenizer == "toki-pona":
         raise ValueError("QuAC and TriviaQA generation require a tokenizer that supports the benchmark prompts.")
-    # ITA2 can add one shift per character. Budget conservatively for both.
-    budget = model.config.max_seq_len - max_new_tokens - 1
-    if model.config.tokenizer == "ita2":
-        budget //= 2
+    max_prompt_tokens = model.config.max_seq_len - max_new_tokens
+    is_ita2 = model.config.tokenizer == "ita2"
+    budget = max_prompt_tokens - 1
     if max_new_tokens < 1 or budget < 1:
         raise ValueError("max-answer-tokens must be positive and leave room for the prompt")
     if evidence_dir is not None:
@@ -357,16 +395,71 @@ def generate_predictions(
         if question.dialogue != previous_dialogue:
             history.clear()
             previous_dialogue = question.dialogue
-        prompt, truncated = _build_prompt(question, history, budget, evidence_dir)
-        truncated_prompts += truncated
+        question_budget = budget
+        header, tail = _prompt_parts(question, evidence_dir)
+        if is_ita2:
+            # Check actual ITA2 token count of header+tail so fitting prompts are not
+            # falsely rejected by a 2x byte estimate, and overflowing questions fail
+            # explicitly instead of slicing off Question:/Answer:.
+            base_ids = tokenizer.encode(header + tail)
+            if len(base_ids) > max_prompt_tokens:
+                raise ValueError(f"Question {question.id} does not fit with the requested answer budget")
+            question_budget = len((header + tail).encode("utf-8")) + (max_prompt_tokens - len(base_ids)) // 2
+        prompt, truncated = _build_prompt(question, history, question_budget, evidence_dir)
         prompt_ids = tokenizer.encode(prompt)
-        tokens, _ = autoregressive_generate(
-            model, prompt_ids,
-            max_new_tokens=max_new_tokens, eos_token_id=tokenizer.eos_token_id,
-        )
+        if len(prompt_ids) > max_prompt_tokens:
+            # Multi-symbol NFKD expansions in ITA2 (e.g. "㏘" -> "P.M.") can exceed
+            # the conservative byte estimate; binary-search middle while keeping header/tail intact.
+            truncated = True
+            middle = prompt[len(header):len(prompt) - len(tail)]
+            if middle:
+                lo, hi = 0, len(middle)
+                best_ids = base_ids if is_ita2 else tokenizer.encode(header + tail)
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    cand_ids = tokenizer.encode(header + middle[:mid] + tail)
+                    if len(cand_ids) <= max_prompt_tokens:
+                        best_ids = cand_ids
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                prompt_ids = best_ids
+            else:
+                raise ValueError(f"Question {question.id} does not fit with the requested answer budget")
+        truncated_prompts += truncated
+        decode_chunk = tokenizer.decoder(prompt_ids)
+        parts: list[str] = []
+        has_content = False
+        flushed = False
+        # Stream tokens and stop early once non-whitespace text is followed by a newline.
+        with closing(
+            autoregressive_stream(
+                model,
+                prompt_ids,
+                max_new_tokens=max_new_tokens,
+                eos_token_id=tokenizer.eos_token_id,
+            )
+        ) as stream:
+            for chunk in stream:
+                flushed = chunk.is_finished
+                piece = decode_chunk(chunk.token_ids, final=chunk.is_finished)
+                if piece:
+                    parts.append(piece)
+                    if not has_content:
+                        stripped = piece.lstrip()
+                        if stripped:
+                            has_content = True
+                            if "\n" in stripped:
+                                break
+                    elif "\n" in piece:
+                        break
+        if not flushed:
+            tail = decode_chunk([], final=True)
+            if tail:
+                parts.append(tail)
         # Both protocols expect one short answer. Stop at the first nonempty
         # line of the completion to exclude any subsequent generated turns.
-        answer = tokenizer.decoder(prompt_ids)(tokens).strip().partition("\n")[0].strip()
+        answer = "".join(parts).strip().partition("\n")[0].strip()
         predictions[question.id] = Prediction(answer)
         if question.dialogue is not None:
             history.append(f"\n\nQuestion: {question.text}\nAnswer: {answer}")

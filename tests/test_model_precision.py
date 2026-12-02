@@ -8,6 +8,7 @@ import pytest
 from fp64_moe import (
     FP64AdamW,
     FP64MoETransformer,
+    LayerKVCache,
     ModelConfig,
     MoEConfig,
     SpeculativeConfig,
@@ -16,6 +17,7 @@ from fp64_moe import (
     train_step,
 )
 from fp64_moe.config import QUANTIZED_PRECISIONS, Precision
+from fp64_moe.ops import rmsnorm_forward
 from fp64_moe.quantization import quantize
 
 
@@ -54,7 +56,7 @@ def test_lower_precision_training_and_checkpoint(tmp_path, precision: Precision,
     model.forward([[1, 2]], kv_cache=cache)
     if precision in QUANTIZED_PRECISIONS:
         for values in (cache.layers[0].k, cache.layers[0].v):
-            populated = values[:, :cache.seq_len]
+            populated = values[:, :, :cache.seq_len]
             np.testing.assert_array_equal(populated, quantize(populated, precision))
     cached = model.forward([[3]], kv_cache=cache, start_pos=2).logits
     full = model.forward(inputs).logits
@@ -135,3 +137,66 @@ def test_checkpoint_can_be_converted_to_low_bit(tmp_path, precision: Precision) 
     for name, weights in model.named_parameters().items():
         expected = quantize(weights.astype(np.float32), precision)
         np.testing.assert_array_equal(converted.named_parameters()[name], expected)
+
+
+def test_rmsnorm_non_fp64_preserves_fp32_dtype() -> None:
+    x = np.array([[1.0, -2.0, 3.0, -4.0]], dtype=np.float32)
+    w = np.ones((4,), dtype=np.float32)
+    out, inv_rms = rmsnorm_forward(x, w, eps=1e-6)
+    assert out.dtype == np.float32
+    assert inv_rms.dtype == np.float32
+
+
+def test_fp64_adamw_default_precision_preserves_quantization() -> None:
+    config = ModelConfig(
+        precision="fp8", vocab_size=32, hidden_dim=16, num_layers=1,
+        num_heads=2, num_kv_heads=1, max_seq_len=16, dense_intermediate_dim=24, moe=None,
+    )
+    model = FP64MoETransformer(config)
+    params = model.named_parameters()
+    optimizer = FP64AdamW(params, lr=1e-2, compensated_update=False, precision="fp8")
+    assert optimizer.comp == {}
+
+    _, grads = model.forward_with_loss([[1, 2, 3]], [[2, 3, 4]])
+    before = model.embed_tokens.copy()
+    grad_norm = optimizer.step(grads)
+    assert np.isfinite(grad_norm)
+    assert not np.array_equal(before, model.embed_tokens)
+    for name, arr in params.items():
+        np.testing.assert_array_equal(arr, quantize(arr, "fp8"), err_msg=f"{name} lost fp8 quantization")
+
+
+def test_int4_kv_cache_lazy_shadow_buffer_growth() -> None:
+    cache = LayerKVCache(
+        batch_size=1,
+        max_seq_len=150,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype=np.float32,
+        packed=True,
+    )
+    assert cache._unpacked_capacity == 64
+    assert cache._k_unpacked is not None and cache._k_unpacked.shape[2] == 64
+    assert cache._v_unpacked is not None and cache._v_unpacked.shape[2] == 64
+
+    rng = np.random.default_rng(123)
+    k1 = rng.normal(size=(1, 64, 2, 8)).astype(np.float32)
+    v1 = rng.normal(size=(1, 64, 2, 8)).astype(np.float32)
+    cache.append(k1, v1)
+    assert cache._unpacked_capacity == 64
+
+    # Crossing 64 tokens doubles capacity to 128 while preserving prior unpacked tokens.
+    k2 = rng.normal(size=(1, 1, 2, 8)).astype(np.float32)
+    v2 = rng.normal(size=(1, 1, 2, 8)).astype(np.float32)
+    k_out, v_out = cache.append(k2, v2)
+    assert cache._unpacked_capacity == 128
+    assert k_out.shape == (1, 2, 65, 8)
+
+    # Growing past 128 clamps to max_seq_len (150).
+    k3 = rng.normal(size=(1, 70, 2, 8)).astype(np.float32)
+    v3 = rng.normal(size=(1, 70, 2, 8)).astype(np.float32)
+    k_out, v_out = cache.append(k3, v3)
+    assert cache._unpacked_capacity == 150
+    assert k_out.shape == (1, 2, 135, 8)
+    np.testing.assert_array_equal(k_out, cache.k.unpack((slice(None), slice(None), slice(0, 135))))
+    np.testing.assert_array_equal(v_out, cache.v.unpack((slice(None), slice(None), slice(0, 135))))
