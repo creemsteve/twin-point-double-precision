@@ -15,7 +15,8 @@ from .backend import backend_info
 from .config import ModelConfig, ServerConfig, SpeculativeConfig
 from .model import FP64MoETransformer
 from .speculative import SpeculativeDecoder, SpeculativeStats, autoregressive_generate
-from .tokenizer import ByteTokenizer, ITA2Tokenizer, create_tokenizer
+from .tokenizer import Tokenizer, create_tokenizer
+from .toki_pona import TOKI_PONA_PROMPT
 
 
 class CompletionRequest(BaseModel):
@@ -52,7 +53,7 @@ class ChatCompletionRequest(BaseModel):
 
 
 class BenchmarkRequest(BaseModel):
-    prompt: str = "Explain why FP64 precision matters in Mixture-of-Experts routing:"
+    prompt: str | None = None
     max_tokens: int = Field(default=32, ge=1, le=512)
     draft_steps: int = Field(default=4, ge=1, le=16)
     adaptive_draft_steps: bool = True
@@ -110,7 +111,15 @@ class ServerMetrics:
         }
 
 
-def _format_chat_prompt(messages: list[ChatMessage]) -> str:
+def _format_chat_prompt(messages: list[ChatMessage], *, toki_pona: bool = False) -> str:
+    if toki_pona:
+        # Role labels must also be representable in the model vocabulary.
+        roles = {"system": "lawa", "developer": "lawa", "user": "jan", "assistant": "ilo", "tool": "ilo pali"}
+        try:
+            turns = [f"{roles[message.role]}.\n{message.content}" for message in messages]
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=f"Unsupported chat role {exc.args[0]!r}") from exc
+        return "\n".join([*turns, "ilo.\n"])
     parts = [f"<|{m.role}|>\n{m.content}" for m in messages]
     parts.append("<|assistant|>\n")
     return "\n".join(parts)
@@ -119,14 +128,15 @@ def _format_chat_prompt(messages: list[ChatMessage]) -> str:
 def create_app(
     target_model: FP64MoETransformer | None = None,
     draft_model: FP64MoETransformer | None = None,
-    tokenizer: ByteTokenizer | ITA2Tokenizer | None = None,
+    tokenizer: Tokenizer | None = None,
     server_config: ServerConfig | None = None,
 ) -> FastAPI:
     """Create FastAPI speculative decoding server backed by FP64 MoE models."""
     cfg = server_config or ServerConfig()
     target = target_model or FP64MoETransformer(ModelConfig.tiny_target())
     draft = draft_model or FP64MoETransformer(
-        replace(ModelConfig.tiny_draft(vocab_size=target.config.vocab_size), tokenizer=target.config.tokenizer)
+        replace(ModelConfig.tiny_draft(vocab_size=target.config.vocab_size), tokenizer=target.config.tokenizer,
+                precision="int4" if target.config.precision == "int4" else "fp64")
     )
     tok = tokenizer or create_tokenizer(target.config.tokenizer, target.config.vocab_size)
     if tok.name != target.config.tokenizer or tok.vocab_size != target.config.vocab_size:
@@ -156,7 +166,7 @@ def create_app(
             "target_model": {
                 "name": target.config.name,
                 "precision": target.config.precision,
-                "parameter_dtype": target.config.parameter_dtype.name,
+                "parameter_dtype": target.config.parameter_storage,
                 "compute_dtype": target.config.compute_dtype.name,
                 "total_params": target.parameter_count(),
                 "active_params_per_token": target.active_parameter_count(),
@@ -167,7 +177,7 @@ def create_app(
             "draft_model": {
                 "name": draft.config.name,
                 "precision": draft.config.precision,
-                "parameter_dtype": draft.config.parameter_dtype.name,
+                "parameter_dtype": draft.config.parameter_storage,
                 "compute_dtype": draft.config.compute_dtype.name,
                 "total_params": draft.parameter_count(),
                 "active_params_per_token": draft.active_parameter_count(),
@@ -187,7 +197,7 @@ def create_app(
                     "object": "model",
                     "owned_by": "twin-point-double-precision",
                     "precision": target.config.precision,
-                    "dtype": target.config.parameter_dtype.name,
+                    "dtype": target.config.parameter_storage,
                     "compute_dtype": target.config.compute_dtype.name,
                     "target_params": target.parameter_count(),
                     "draft_params": draft.parameter_count(),
@@ -204,7 +214,10 @@ def create_app(
         }
 
     def _encode_prompt(prompt_text: str) -> list[int]:
-        ids = tok.encode(prompt_text, add_bos=True, add_eos=False)
+        try:
+            ids = tok.encode(prompt_text, add_bos=True, add_eos=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not ids:
             raise HTTPException(status_code=400, detail="Prompt encoded to empty sequence")
         if len(ids) >= target.config.max_seq_len:
@@ -251,7 +264,8 @@ def create_app(
                                 "index": 0,
                                 "text": text_piece,
                                 "token_ids": chunk.token_ids,
-                                "finish_reason": "stop" if chunk.is_finished else None,
+                                "finish_reason": ("length" if tok.eos_token_id is None else "stop")
+                                if chunk.is_finished else None,
                             }
                         ],
                     }
@@ -323,7 +337,7 @@ def create_app(
 
     @app.post("/v1/chat/completions")
     def chat_completions(req: ChatCompletionRequest) -> Any:
-        prompt_text = _format_chat_prompt(req.messages)
+        prompt_text = _format_chat_prompt(req.messages, toki_pona=tok.name == "toki-pona")
         prompt_ids = _encode_prompt(prompt_text)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
@@ -363,7 +377,8 @@ def create_app(
                             {
                                 "index": 0,
                                 "delta": delta,
-                                "finish_reason": "stop" if chunk.is_finished else None,
+                                "finish_reason": ("length" if tok.eos_token_id is None else "stop")
+                                if chunk.is_finished else None,
                             }
                         ],
                     }
@@ -430,7 +445,9 @@ def create_app(
 
     @app.post("/v1/speculative/benchmark")
     def benchmark(req: BenchmarkRequest) -> dict[str, Any]:
-        prompt_ids = _encode_prompt(req.prompt)
+        default = (TOKI_PONA_PROMPT if tok.name == "toki-pona"
+                   else "Explain why FP64 precision matters in Mixture-of-Experts routing:")
+        prompt_ids = _encode_prompt(default if req.prompt is None else req.prompt)
         spec_cfg = SpeculativeConfig(
             draft_steps=req.draft_steps,
             adaptive_draft_steps=req.adaptive_draft_steps,

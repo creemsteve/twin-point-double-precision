@@ -15,14 +15,16 @@ from .moe import FP64MoELayer, MoEForwardStats, SwiGLUFFN
 from .ops import (
     FP64PrecisionTracker,
     FloatArray,
+    Weight,
     cross_entropy_loss,
+    int4_training_math,
     linear_forward,
     matmul,
     precompute_rope_tables,
     rmsnorm_forward,
 )
 
-from .quantization import quantize
+from .quantization import PackedInt4, quantize, store_weight, unpack_weight
 
 
 def _rmsnorm_backward(
@@ -62,22 +64,28 @@ class TransformerBlock:
     def __init__(self, config: ModelConfig, layer_idx: int, rng: np.random.Generator) -> None:
         self.config = config
         self.layer_idx = layer_idx
-        self.norm1_w = np.ones((config.hidden_dim,), dtype=config.parameter_dtype)
+        self.norm1_w = store_weight(
+            np.ones(config.hidden_dim, dtype=config.parameter_dtype), config.precision
+        )
         self.attn = GroupedQueryAttention(config, rng)
-        self.norm2_w = np.ones((config.hidden_dim,), dtype=config.parameter_dtype)
+        self.norm2_w = store_weight(
+            np.ones(config.hidden_dim, dtype=config.parameter_dtype), config.precision
+        )
 
         self.is_moe = config.moe is not None
         if config.moe is not None:
             self.ffn: FP64MoELayer | SwiGLUFFN = FP64MoELayer(
-                config.hidden_dim, config.moe, config.init_std, rng, dtype=config.parameter_dtype
+                config.hidden_dim, config.moe, config.init_std, rng,
+                dtype=config.parameter_dtype, precision=config.precision,
             )
         else:
             self.ffn = SwiGLUFFN(
-                config.hidden_dim, config.dense_intermediate_dim, config.init_std, rng, dtype=config.parameter_dtype
+                config.hidden_dim, config.dense_intermediate_dim, config.init_std, rng,
+                dtype=config.parameter_dtype, precision=config.precision,
             )
 
-    def parameters(self) -> dict[str, FloatArray]:
-        params: dict[str, FloatArray] = {
+    def parameters(self) -> dict[str, Weight]:
+        params: dict[str, Weight] = {
             "norm1_w": self.norm1_w,
             "norm2_w": self.norm2_w,
         }
@@ -153,7 +161,7 @@ class TransformerBlock:
             grads[f"ffn.{k}"] = v
 
         d_h_mid_from_norm2, d_norm2_w = _rmsnorm_backward(
-            d_h_norm2, state["h_mid"], self.norm2_w, state["inv_rms2"]
+            d_h_norm2, state["h_mid"], unpack_weight(self.norm2_w), state["inv_rms2"]
         )
         grads["norm2_w"] = d_norm2_w
         d_h_mid = d_out + d_h_mid_from_norm2
@@ -164,7 +172,7 @@ class TransformerBlock:
             grads[f"attn.{k}"] = v
 
         d_x_from_norm1, d_norm1_w = _rmsnorm_backward(
-            d_h_norm1, state["x"], self.norm1_w, state["inv_rms1"]
+            d_h_norm1, state["x"], unpack_weight(self.norm1_w), state["inv_rms1"]
         )
         grads["norm1_w"] = d_norm1_w
         d_x = d_h_mid + d_x_from_norm1
@@ -179,19 +187,23 @@ class FP64MoETransformer:
         self.rng = np.random.default_rng(config.seed)
         assert config.head_dim is not None
 
-        self.embed_tokens = self.rng.normal(
+        embedding = self.rng.normal(
             0.0, config.init_std, (config.vocab_size, config.hidden_dim)
         ).astype(config.parameter_dtype)
+        self.embed_tokens = store_weight(embedding, config.precision)
         self.blocks = [
             TransformerBlock(config, idx, self.rng) for idx in range(config.num_layers)
         ]
-        self.norm_f_w = np.ones((config.hidden_dim,), dtype=config.parameter_dtype)
+        self.norm_f_w = store_weight(
+            np.ones(config.hidden_dim, dtype=config.parameter_dtype), config.precision
+        )
         if config.tie_word_embeddings:
             self.lm_head_w = self.embed_tokens
         else:
-            self.lm_head_w = self.rng.normal(
+            head = self.rng.normal(
                 0.0, config.init_std, (config.vocab_size, config.hidden_dim)
             ).astype(config.parameter_dtype)
+            self.lm_head_w = store_weight(head, config.precision)
 
         self.cos_tab, self.sin_tab = precompute_rope_tables(
             config.max_seq_len, config.head_dim, config.rope_theta
@@ -203,8 +215,8 @@ class FP64MoETransformer:
             for parameter in self.named_parameters().values():
                 parameter[...] = quantize(parameter, config.precision)
 
-    def named_parameters(self) -> dict[str, FloatArray]:
-        params: dict[str, FloatArray] = {
+    def named_parameters(self) -> dict[str, Weight]:
+        params: dict[str, Weight] = {
             "embed_tokens": self.embed_tokens,
             "norm_f_w": self.norm_f_w,
         }
@@ -233,7 +245,24 @@ class FP64MoETransformer:
     def create_kv_cache(self, batch_size: int = 1) -> KVCache:
         return KVCache(self.config, batch_size=batch_size)
 
+    def _embed(self, ids: NDArray[np.int64]) -> FloatArray:
+        # Only unpack the requested embedding rows for the lookup.
+        weight = self.embed_tokens
+        rows = weight.unpack(ids) if isinstance(weight, PackedInt4) else weight[ids]
+        return np.ascontiguousarray(rows, dtype=self.config.compute_dtype)
+
     def forward(
+        self,
+        input_ids: NDArray[np.int64] | list[list[int]] | list[int],
+        kv_cache: KVCache | None = None,
+        start_pos: int = 0,
+        training: bool = False,
+        last_only: bool = False,
+    ) -> ModelOutput:
+        with int4_training_math(training and self.config.precision == "int4"):
+            return self._forward(input_ids, kv_cache, start_pos, training, last_only)
+
+    def _forward(
         self,
         input_ids: NDArray[np.int64] | list[list[int]] | list[int],
         kv_cache: KVCache | None = None,
@@ -250,7 +279,7 @@ class FP64MoETransformer:
                 f"Sequence length {start_pos + seq_len} exceeds max_seq_len {self.config.max_seq_len}"
             )
 
-        h = np.ascontiguousarray(self.embed_tokens[ids], dtype=self.config.compute_dtype)
+        h = self._embed(ids)
         total_aux = 0.0
         total_z = 0.0
         total_dropped = 0
@@ -302,8 +331,17 @@ class FP64MoETransformer:
         input_ids: NDArray[np.int64] | list[list[int]],
         targets: NDArray[np.int64] | list[list[int]],
         include_aux_loss: bool = True,
-    ) -> tuple[dict[str, float], dict[str, FloatArray]]:
-        """Full forward + analytical backward pass for training and gradient checks."""
+    ) -> tuple[dict[str, float], dict[str, Weight]]:
+        """Run training forward/backward, returning packed gradients in INT4 mode."""
+        with int4_training_math(self.config.precision == "int4"):
+            return self._forward_with_loss(input_ids, targets, include_aux_loss)
+
+    def _forward_with_loss(
+        self,
+        input_ids: NDArray[np.int64] | list[list[int]],
+        targets: NDArray[np.int64] | list[list[int]],
+        include_aux_loss: bool,
+    ) -> tuple[dict[str, float], dict[str, Weight]]:
         ids = np.asarray(input_ids, dtype=np.int64)
         if ids.ndim == 1:
             ids = ids[None, :]
@@ -311,7 +349,7 @@ class FP64MoETransformer:
         if tgt.ndim == 1:
             tgt = tgt[None, :]
 
-        h = np.ascontiguousarray(self.embed_tokens[ids], dtype=self.config.compute_dtype)
+        h = self._embed(ids)
         block_states: list[dict[str, Any]] = []
         total_aux = 0.0
         total_z = 0.0
@@ -353,29 +391,32 @@ class FP64MoETransformer:
             z_term = self.config.moe.router_z_loss_coef * total_z
         total_loss = ce_loss + aux_term + z_term
 
-        grads: dict[str, FloatArray] = {}
+        grads: dict[str, Weight] = {}
         d_logits_flat = d_logits.reshape(-1, vocab)
         h_norm_flat = h_norm.reshape(-1, self.config.hidden_dim)
         d_lm_head = matmul(d_logits_flat.T, h_norm_flat)
         d_h_norm = matmul(d_logits_flat, self.lm_head_w).reshape(bsz, seq_len, self.config.hidden_dim)
 
-        d_h, d_norm_f_w = _rmsnorm_backward(d_h_norm, h_pre_norm, self.norm_f_w, inv_rms_f)
-        grads["norm_f_w"] = d_norm_f_w
+        d_h, d_norm_f_w = _rmsnorm_backward(d_h_norm, h_pre_norm, unpack_weight(self.norm_f_w), inv_rms_f)
+        # Store each completed gradient in the parameter precision used by
+        # INT4 training. Other modes retain their existing compute-dtype arrays.
+        precision = self.config.precision
+        grads["norm_f_w"] = store_weight(d_norm_f_w, precision)
 
         for idx in reversed(range(len(self.blocks))):
             d_h, blk_grads = self.blocks[idx].backward(
                 d_h, block_states[idx], include_aux_loss=include_aux_loss
             )
             for k, v in blk_grads.items():
-                grads[f"blocks.{idx}.{k}"] = v
+                grads[f"blocks.{idx}.{k}"] = store_weight(v, precision)
 
-        d_embed = np.zeros_like(self.embed_tokens, dtype=self.config.compute_dtype)
+        d_embed = np.zeros(self.embed_tokens.shape, dtype=self.config.compute_dtype)
         np.add.at(d_embed, ids.reshape(-1), d_h.reshape(-1, self.config.hidden_dim))
         if self.config.tie_word_embeddings:
-            grads["embed_tokens"] = d_embed + d_lm_head
+            grads["embed_tokens"] = store_weight(d_embed + d_lm_head, precision)
         else:
-            grads["embed_tokens"] = d_embed
-            grads["lm_head_w"] = d_lm_head
+            grads["embed_tokens"] = store_weight(d_embed, precision)
+            grads["lm_head_w"] = store_weight(d_lm_head, precision)
 
         metrics = {
             "total_loss": float(total_loss),
@@ -389,7 +430,13 @@ class FP64MoETransformer:
         out_dir = Path(directory)
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "config.json").write_text(json.dumps(self.config.to_dict(), indent=2))
-        params = self.named_parameters()
+        params = {}
+        for name, weights in self.named_parameters().items():
+            if isinstance(weights, PackedInt4):
+                params[name] = weights.codes
+                params[f"{name}.peak"] = weights.peaks
+            else:
+                params[name] = weights
         # The archive filename is part of the checkpoint format.
         np.savez(out_dir / "weights_fp64.npz", **params)
         return out_dir
@@ -409,7 +456,17 @@ class FP64MoETransformer:
             for name, arr in params.items():
                 if name not in data:
                     raise KeyError(f"Missing weight '{name}' in checkpoint {in_dir}")
-                loaded = np.asarray(data[name], dtype=arr.dtype)
+                loaded = data[name]
+                if saved_precision == "int4":
+                    packed = arr if isinstance(arr, PackedInt4) else PackedInt4(arr.shape)
+                    packed.restore(loaded, data[f"{name}.peak"])
+                    if packed is arr:
+                        continue
+                    loaded = packed.unpack()
+                if isinstance(arr, PackedInt4):
+                    arr.update(loaded)
+                    continue
+                loaded = loaded.astype(arr.dtype, copy=False)
                 if loaded.shape != arr.shape:
                     raise ValueError(
                         f"Shape mismatch for '{name}': expected {arr.shape}, got {loaded.shape}"

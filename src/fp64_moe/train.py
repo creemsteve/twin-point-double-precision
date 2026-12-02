@@ -7,16 +7,16 @@ from numpy.typing import NDArray
 
 from .config import QUANTIZED_PRECISIONS, Precision
 from .model import FP64MoETransformer
-from .ops import FloatArray, log_softmax_forward, softmax_forward
-from .quantization import quantize
+from .ops import FloatArray, Weight, log_softmax_forward, softmax_forward
+from .quantization import PackedInt4, quantize, unpack_weight
 
 
 class FP64AdamW:
-    """AdamW optimizer in the model compute dtype with Neumaier-compensated parameter updates."""
+    """AdamW with compensated updates and packed state for INT4 weights."""
 
     def __init__(
         self,
-        params: dict[str, FloatArray],
+        params: dict[str, Weight],
         lr: float = 1e-3,
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-12,
@@ -33,21 +33,20 @@ class FP64AdamW:
         self.compensated_update = compensated_update
         self.step_count = 0
 
-        self.m: dict[str, FloatArray] = {
-            k: np.zeros_like(v, dtype=np.result_type(v.dtype, np.float32)) for k, v in params.items()
-        }
-        self.v: dict[str, FloatArray] = {
-            k: np.zeros_like(v, dtype=np.result_type(v.dtype, np.float32)) for k, v in params.items()
-        }
-        self.comp: dict[str, FloatArray] = {
-            k: np.zeros_like(v, dtype=np.result_type(v.dtype, np.float32)) for k, v in params.items()
-        }
+        def state_for(param: Weight, *, variance: bool = False) -> Weight:
+            if isinstance(param, PackedInt4):
+                return PackedInt4(param.shape, log_unsigned=variance)
+            return np.zeros(param.shape, dtype=np.result_type(param.dtype, np.float32))
 
-    def step(self, grads: dict[str, FloatArray], *, precision: Precision = "fp64") -> float:
+        self.m = {name: state_for(param) for name, param in params.items()}
+        self.v = {name: state_for(param, variance=True) for name, param in params.items()}
+        self.comp = {name: state_for(param) for name, param in params.items()}
+
+    def step(self, grads: dict[str, Weight], *, precision: Precision = "fp64") -> float:
         """Apply one AdamW step and return the pre-clip global gradient L2 norm."""
         sq_norm = 0.0
         for name in self.params:
-            g = grads[name].astype(self.m[name].dtype, copy=False)
+            g = unpack_weight(grads[name]).astype(self._compute_dtype(name), copy=False)
             sq_norm += float(np.sum(g * g))
         grad_norm = float(np.sqrt(sq_norm))
 
@@ -60,32 +59,50 @@ class FP64AdamW:
         bc2 = 1.0 - (self.beta2 ** self.step_count)
 
         for name, param in self.params.items():
-            g = grads[name].astype(self.m[name].dtype, copy=False) * clip_coef
-            m = self.m[name]
-            v = self.v[name]
-            m[:] = self.beta1 * m + (1.0 - self.beta1) * g
-            v[:] = self.beta2 * v + (1.0 - self.beta2) * (g * g)
+            g = unpack_weight(grads[name]).astype(self._compute_dtype(name), copy=False) * clip_coef
+            m = self.beta1 * unpack_weight(self.m[name]) + (1.0 - self.beta1) * g
+            v = self.beta2 * unpack_weight(self.v[name]) + (1.0 - self.beta2) * (g * g)
+            # Retain only packed moments between steps. Bias correction and the
+            # elementwise AdamW update use transient compute-dtype arithmetic.
+            self._write_state(self.m[name], m)
+            self._write_state(self.v[name], v)
 
             m_hat = m / bc1
             v_hat = v / bc2
-            weights = param.astype(m.dtype, copy=False)
+            stored = unpack_weight(param)
+            weights = stored.astype(m.dtype, copy=False)
             delta = -self.lr * (m_hat / (np.sqrt(v_hat) + self.eps) + self.weight_decay * weights)
 
+            y = delta + unpack_weight(self.comp[name]) if self.compensated_update else delta
+            candidate = (weights + y).astype(stored.dtype, copy=False)
+            if isinstance(param, PackedInt4):
+                param.update(candidate)
+                rounded = param.unpack() if self.compensated_update else candidate
+            else:
+                rounded = quantize(candidate, precision)
             if self.compensated_update:
                 # Carry the rounding error from writing back to parameter storage.
-                c = self.comp[name]
-                y = delta + c
-                t = quantize((weights + y).astype(param.dtype, copy=False), precision)
-                c[:] = np.where(
+                residual = np.where(
                     np.abs(weights) >= np.abs(y),
-                    (weights - t) + y,
-                    (y - t) + weights,
+                    (weights - rounded) + y,
+                    (y - rounded) + weights,
                 )
-                param[...] = t
-            else:
-                param[...] = quantize((weights + delta).astype(param.dtype, copy=False), precision)
+                self._write_state(self.comp[name], residual)
+            if not isinstance(param, PackedInt4):
+                param[...] = rounded
 
         return grad_norm
+
+    def _compute_dtype(self, name: str) -> np.dtype:
+        moment = self.m[name]
+        return np.dtype(np.float32) if isinstance(moment, PackedInt4) else moment.dtype
+
+    @staticmethod
+    def _write_state(state: Weight, values: FloatArray) -> None:
+        if isinstance(state, PackedInt4):
+            state.update(values)
+        else:
+            state[...] = values
 
 
 @dataclass

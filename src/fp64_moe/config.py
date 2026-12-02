@@ -5,10 +5,10 @@ from typing import Any, Literal, get_args
 
 import numpy as np
 
-from .tokenizer import ITA2_VOCAB_SIZE, TOKENIZERS, TokenizerName
+from .tokenizer import TOKENIZERS, TokenizerName, create_tokenizer
 
 
-Precision = Literal["fp64", "fp32", "fp16", "fp8", "fp4", "int2", "int1"]
+Precision = Literal["fp64", "fp32", "fp16", "fp8", "fp4", "int4", "int2", "int1"]
 PRECISIONS = get_args(Precision)
 QUANTIZED_PRECISIONS = ("fp8", "fp4", "int2", "int1")
 
@@ -71,8 +71,8 @@ class ModelConfig:
     def __post_init__(self) -> None:
         if self.tokenizer not in TOKENIZERS:
             raise ValueError(f"Unknown tokenizer: {self.tokenizer!r}")
-        if self.tokenizer == "ita2" and self.vocab_size != ITA2_VOCAB_SIZE:
-            raise ValueError(f"ITA2 requires a vocabulary of {ITA2_VOCAB_SIZE} tokens")
+        if self.tokenizer != "byte":
+            create_tokenizer(self.tokenizer, self.vocab_size)
         if self.precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}, got {self.precision!r}")
         if self.hidden_dim % self.num_heads != 0:
@@ -88,8 +88,12 @@ class ModelConfig:
 
     @property
     def parameter_dtype(self) -> np.dtype:
-        # The quantized modes emulate low-bit values in FP32 buffers.
+        # INT4 uses FP32 at the math boundary. Its persistent buffers are packed.
         return np.dtype({"fp64": np.float64, "fp16": np.float16}.get(self.precision, np.float32))
+
+    @property
+    def parameter_storage(self) -> str:
+        return "int4" if self.precision == "int4" else self.parameter_dtype.name
 
     @property
     def compute_dtype(self) -> np.dtype:

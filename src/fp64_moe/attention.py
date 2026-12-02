@@ -7,9 +7,9 @@ import numpy as np
 
 from .config import ModelConfig
 from .kv_cache import KVCache
-from .ops import FloatArray, apply_rope, linear_forward, matmul, softmax_forward
+from .ops import FloatArray, Weight, apply_rope, linear_forward, matmul, softmax_forward
 
-from .quantization import quantize
+from .quantization import quantize, store_weight, unpack_weight
 
 
 class GroupedQueryAttention:
@@ -25,21 +25,16 @@ class GroupedQueryAttention:
         self.head_dim = config.head_dim
         self.scale = 1.0 / math.sqrt(float(self.head_dim))
 
-        std = config.init_std
-        self.wq = rng.normal(0.0, std, (self.num_heads * self.head_dim, self.hidden_dim)).astype(
-            config.parameter_dtype
-        )
-        self.wk = rng.normal(
-            0.0, std, (self.num_kv_heads * self.head_dim, self.hidden_dim)
-        ).astype(config.parameter_dtype)
-        self.wv = rng.normal(
-            0.0, std, (self.num_kv_heads * self.head_dim, self.hidden_dim)
-        ).astype(config.parameter_dtype)
-        self.wo = rng.normal(0.0, std, (self.hidden_dim, self.num_heads * self.head_dim)).astype(
-            config.parameter_dtype
-        )
+        def weight(rows: int, columns: int) -> Weight:
+            values = rng.normal(0.0, config.init_std, (rows, columns)).astype(config.parameter_dtype)
+            return store_weight(values, config.precision)
 
-    def parameters(self) -> dict[str, FloatArray]:
+        self.wq = weight(self.num_heads * self.head_dim, self.hidden_dim)
+        self.wk = weight(self.num_kv_heads * self.head_dim, self.hidden_dim)
+        self.wv = weight(self.num_kv_heads * self.head_dim, self.hidden_dim)
+        self.wo = weight(self.hidden_dim, self.num_heads * self.head_dim)
+
+    def parameters(self) -> dict[str, Weight]:
         return {
             "wq": self.wq,
             "wk": self.wk,
@@ -74,6 +69,10 @@ class GroupedQueryAttention:
         v_proj = quantize(v_proj, self.config.precision)
         if kv_cache is not None:
             k_full, v_full = kv_cache.update(layer_idx, k_rot, v_proj)
+        elif self.config.precision == "int4":
+            # The full-sequence path uses the same per-token/head quantizer.
+            k_full = unpack_weight(store_weight(k_rot, "int4"))
+            v_full = unpack_weight(store_weight(v_proj, "int4"))
         else:
             # Match cached inference when keys and values are rounded for storage.
             k_full = k_rot.astype(self.config.parameter_dtype, copy=False)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Generator
 from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
 
@@ -125,12 +126,15 @@ def autoregressive_generate(
     temperature: float = 0.0,
     top_k: int = 0,
     top_p: float = 1.0,
-    eos_token_id: int | None = 2,
+    eos_token_id: int | None | Literal["auto"] = "auto",
     seed: int | None = None,
 ) -> tuple[list[int], SpeculativeStats]:
     """Standard KV-cached FP64 autoregressive generation (baseline & reference)."""
     if not prompt_ids:
         raise ValueError("prompt_ids must be non-empty")
+    # TP4 assigns every nibble to its encoding, including the usual EOS ID.
+    if eos_token_id == "auto":
+        eos_token_id = None if model.config.tokenizer == "toki-pona" else 2
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
     kv = model.create_kv_cache(batch_size=1)
@@ -192,11 +196,13 @@ class SpeculativeDecoder:
         prompt_ids: list[int],
         max_new_tokens: int = 64,
         config: SpeculativeConfig | None = None,
-        eos_token_id: int | None = 2,
+        eos_token_id: int | None | Literal["auto"] = "auto",
     ) -> Generator[SpeculativeChunk, None, None]:
         """Yield SpeculativeChunk batches as tokens are verified in FP64."""
         if not prompt_ids:
             raise ValueError("prompt_ids must be non-empty")
+        if eos_token_id == "auto":
+            eos_token_id = None if self.target.config.tokenizer == "toki-pona" else 2
         cfg = config or self.default_config
         rng = np.random.default_rng(cfg.seed)
         t_start = time.perf_counter()
@@ -450,7 +456,7 @@ class SpeculativeDecoder:
         prompt_ids: list[int],
         max_new_tokens: int = 64,
         config: SpeculativeConfig | None = None,
-        eos_token_id: int | None = 2,
+        eos_token_id: int | None | Literal["auto"] = "auto",
     ) -> tuple[list[int], SpeculativeStats]:
         all_tokens: list[int] = []
         last_stats = SpeculativeStats(prompt_tokens=len(prompt_ids))

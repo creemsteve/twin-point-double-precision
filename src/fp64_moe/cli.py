@@ -3,7 +3,10 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import json
+import os
+import sys
 from pathlib import Path
+from threading import Event
 
 import uvicorn
 
@@ -13,7 +16,8 @@ from .config import PRECISIONS, ModelConfig, Precision, ServerConfig, Speculativ
 from .model import FP64MoETransformer
 from .server import create_app
 from .speculative import SpeculativeDecoder, autoregressive_generate
-from .tokenizer import TOKENIZERS, TokenizerName, create_tokenizer
+from .tokenizer import TOKENIZERS, TokenizerName, TokiPonaTokenizer, create_tokenizer
+from .toki_pona import TOKI_PONA_PROMPT, iter_tp4_codes
 
 
 def _load_or_create_models(
@@ -31,7 +35,7 @@ def _load_or_create_models(
         t_cfg = (
             ModelConfig.small_target() if preset == "small" else ModelConfig.tiny_target()
         )
-        if tokenizer == "ita2":
+        if tokenizer is not None and tokenizer != "byte":
             t_cfg = replace(t_cfg, vocab_size=create_tokenizer(tokenizer).vocab_size, tokenizer=tokenizer)
         target = FP64MoETransformer(replace(t_cfg, precision=precision or t_cfg.precision))
 
@@ -63,7 +67,7 @@ def main() -> None:
     p_init.add_argument("--preset", choices=["tiny", "small"], default="tiny")
 
     p_bench = sub.add_parser("benchmark", help="Run speculative vs autoregressive benchmark")
-    p_bench.add_argument("--prompt", default="FP64 precision enables exact MoE routing:")
+    p_bench.add_argument("--prompt", help="Text to continue. Defaults to a prompt for the selected tokenizer.")
     p_bench.add_argument("--max-tokens", type=int, default=32)
     p_bench.add_argument("--draft-steps", type=int, default=4)
     p_bench.add_argument("--temperature", type=float, default=0.0)
@@ -97,13 +101,21 @@ def main() -> None:
     p_studio.add_argument("--output-dir", type=Path, help="Override the checkpoint folder for this window")
     p_studio.add_argument("--settings-dir", type=Path, help="Choose where Studio settings are stored")
 
+    p_pack = sub.add_parser("pack-tp4", help="Pack Toki Pona text files into a .tp4 corpus")
+    p_pack.add_argument("inputs", nargs="+", type=Path)
+    p_pack.add_argument("--output", "-o", type=Path, required=True)
+    p_pack.add_argument("--append", action="store_true", help="Append to an existing TP4 corpus")
+
+    p_unpack = sub.add_parser("unpack-tp4", help="Decode a .tp4 corpus to standard output")
+    p_unpack.add_argument("input", type=Path)
+
     for command in (p_info, p_init, p_bench, p_serve):
         command.add_argument("--tokenizer", choices=TOKENIZERS,
                              help="Text encoding for new models. Defaults to byte or the checkpoint tokenizer.")
         command.add_argument(
             "--precision", choices=PRECISIONS,
-            type=lambda value: {"2": "int2", "1": "int1"}.get(value, value),
-            help="Model precision. Accepts 2 and 1 as aliases for int2 and int1. Defaults to checkpoint precision or FP64.",
+            type=lambda value: {"4": "int4", "2": "int2", "1": "int1"}.get(value, value),
+            help="Model precision. Accepts 4, 2, and 1 as aliases for int4, int2, and int1. Defaults to checkpoint precision or FP64.",
         )
 
     args = parser.parse_args()
@@ -116,7 +128,7 @@ def main() -> None:
                     "backend": backend_info(),
                     "precision": target.config.precision,
                     "tokenizer": target.config.tokenizer,
-                    "parameter_dtype": target.config.parameter_dtype.name,
+                    "parameter_dtype": target.config.parameter_storage,
                     "compute_dtype": target.config.compute_dtype.name,
                     "target_params": target.parameter_count(),
                     "target_active_params": target.active_parameter_count(),
@@ -135,7 +147,12 @@ def main() -> None:
             args.target_ckpt, args.draft_ckpt, preset=args.preset, precision=args.precision, tokenizer=args.tokenizer
         )
         tok = create_tokenizer(target.config.tokenizer, target.config.vocab_size)
-        prompt_ids = tok.encode(args.prompt)
+        default = (TOKI_PONA_PROMPT if tok.name == "toki-pona"
+                   else "FP64 precision enables exact MoE routing:")
+        try:
+            prompt_ids = tok.encode(default if args.prompt is None else args.prompt)
+        except ValueError as exc:
+            p_bench.error(str(exc))
         decoder = SpeculativeDecoder(target, draft)
         spec_tokens, spec_stats = decoder.generate(
             prompt_ids,
@@ -213,6 +230,23 @@ def main() -> None:
             server_config=ServerConfig(host=args.host, port=args.port),
         )
         uvicorn.run(app, host=args.host, port=args.port)
+    elif args.command == "pack-tp4":
+        from .studio import export_corpus
+
+        try:
+            export_corpus(tuple(args.inputs), args.output, Event(),
+                          pdf_cache=args.output.parent / ".pdf-text-cache", progress=lambda _: None,
+                          tokenizer_name="toki-pona", append=args.append)
+        except (OSError, ValueError) as exc:
+            p_pack.error(str(exc))
+    elif args.command == "unpack-tp4":
+        try:
+            with args.input.open("rb") as source:
+                decode = TokiPonaTokenizer().decoder()
+                for codes in iter_tp4_codes(source.read, os.fstat(source.fileno()).st_size, 1024 * 1024):
+                    sys.stdout.write(decode(codes))
+        except (OSError, ValueError) as exc:
+            p_unpack.error(str(exc))
     elif args.command == "train-gui":
         from .studio_ui import main as studio_main
 

@@ -46,15 +46,16 @@ Upload [`train_and_benchmark.ipynb`](notebooks/train_and_benchmark.ipynb) throug
 ## Model Precision
 
 FP64 is the default. The Python API, CLI, and Training Studio also support
-FP32, mixed-precision FP16, and four emulated low-bit modes.
+FP32, mixed-precision FP16, four emulated low-bit modes, and packed INT4.
 
-| Option | Parameters and KV cache | Forward, gradients, and AdamW state |
+| Option | Parameters and KV cache | Training matrix products, gradients, and AdamW state |
 | --- | --- | --- |
 | `fp64` | float64 | float64 |
 | `fp32` | float32 | float32 |
 | `fp16` | float16 | float32 |
 | `fp8` | Scaled E4M3FN values in FP32 buffers | float32 |
 | `fp4` | Scaled E2M1 values in FP32 buffers | float32 |
+| `int4` (`4` on the CLI) | Two signed INT4 values per byte plus an FP32 peak per vector | INT4 operands, INT32 accumulators, packed INT4 gradients and AdamW state |
 | `int2` (`2` on the CLI) | Four signed levels in FP32 buffers | float32 |
 | `int1` (`1` on the CLI) | Two signed levels in FP32 buffers | float32 |
 
@@ -65,7 +66,22 @@ straight-through gradients for rounding. The FP32 buffers and checkpoint
 arrays use four bytes per value, so emulation does not deliver packed storage
 or native low-bit acceleration.
 
-The lower-precision model paths use NumPy. Speculative sampling and rejection
+INT4 training uses a native CPU kernel for forward and backward matrix products.
+It reads two signed four-bit operands from packed buffers and accumulates their
+products in INT32. For each dot product, FP32 row scales restore its magnitude.
+Softmax, normalization, nonlinearities, residuals, and the elementwise AdamW
+update use FP32 working arithmetic.
+
+Weights, completed gradients, and AdamW's first moment, second moment, and
+rounding residuals are packed at two values per byte with an FP32 peak per row.
+The second moment uses unsigned logarithmic levels to preserve small positive
+values. Updates carry the rounding residual in packed form across steps. The
+optimizer keeps no FP32 master copy of the weights.
+
+Run `make kernels` to compile the packed CPU kernel. `fp64-moe info --precision int4`
+reports its availability as `int4_cpu_kernel`. The portable fallback uses the same
+INT4 operands and INT32 accumulation. INT4 inference uses the packed checkpoint
+and KV cache with FP32 matrix products. Speculative sampling and rejection
 probabilities use FP64 in all modes.
 
 ```bash
@@ -78,6 +94,59 @@ In Python, pass `precision="fp32"` to `ModelConfig` or a preset such as
 `ModelConfig.tiny_target(precision="fp32")`. Checkpoints store their precision in
 `config.json`. Older checkpoints default to FP64. Supply `--precision` or
 `load_checkpoint(path, precision="fp16")` to convert checkpoint weights on load.
+
+## Toki Pona 4-bit encoding
+
+TP4 supports all 14 standard Latin Toki Pona letters plus space, period, comma,
+and newline. Each letter and space takes one 4-bit token. Period, comma, and newline
+take two. Encoding folds ASCII uppercase letters to lowercase and normalizes CRLF
+and CR to LF. Other characters raise an error.
+[Toki Pona alphabet](https://www.tokipona.org/pu_Pasi.pdf#page=15)
+
+```bash
+fp64-moe pack-tp4 story.txt more.txt -o corpus.tp4
+fp64-moe unpack-tp4 corpus.tp4 > corpus.txt
+fp64-moe train-gui
+```
+
+In Training Studio, select **toki-pona** under **Text encoding** and **int4** under
+**Precision**. Add `corpus.tp4` through **Input Data**, choose **Use for training**,
+and start the run. Studio can mix TP4 files with Toki Pona text, export or append
+TP4 corpora, and train on its built-in Toki Pona sample. Training windows read
+the packed corpus by token offset. Text encoding and model precision can also be
+selected independently.
+
+```bash
+fp64-moe serve --target-ckpt /path/to/studio/checkpoint
+fp64-moe benchmark --tokenizer toki-pona --precision int4 --prompt "toki pona li"
+```
+
+The server reads both choices from a saved checkpoint. Use Toki Pona prompts in
+the completions and chat endpoints, including when streaming. Generation uses
+the request's token budget and the model context limit because TP4 has no
+dedicated BOS, EOS, or padding ID. An empty prompt is seeded with space.
+The token budget counts nibbles. The text decoder skips reserved punctuation
+escapes and a trailing escape if the model produces them.
+
+### TP4 version 1 file format
+
+A `.tp4` file contains one or more consecutive frames. Each frame starts with
+the bytes `54 50 34 01` and an unsigned 64-bit big-endian count of code nibbles.
+The payload holds `ceil(count / 2)` bytes, high nibble first. An odd count leaves
+a zero low nibble in the final byte. Each frame starts in the direct alphabet.
+
+| Codes (hex) | Meaning |
+| --- | --- |
+| `0`–`D` | `a e i j k l m n o p s t u w`, in code order |
+| `E` | ASCII space |
+| `F 0` | Period |
+| `F 1` | Comma |
+| `F 2` | LF |
+| `F 3`–`F F` | Reserved |
+
+For example, `a.\n` has the five nibbles `0 F 0 F 2` and the three payload
+bytes `0F 0F 20`. Frame boundaries add no characters. Corpus append writes
+an LF separator before the new text. A frame must end on a complete character.
 
 ## GPU and TPU acceleration
 
@@ -157,12 +226,12 @@ The cross-platform desktop studio is written in Python and uses Tk's native widg
 
 Open the **Benchmarks** tab to evaluate QuAC or TriviaQA. Choose a labeled dataset and either a predictions file or a checkpoint folder. A checkpoint saved during the current Studio session is also available through **Use latest training checkpoint**. The tab starts with a limit of five QuAC dialogues or TriviaQA examples. Clear the limit to evaluate the full split. Reports and generated answers are saved automatically in the selected checkpoint folder; the export buttons can also save copies elsewhere.
 
-1. **Training data.** Use the built-in harbor story, paste up to 2 MiB of text, or open **Input Data** to add files and folders. Folders include supported files in their subfolders. The list is saved between launches, and removing an entry removes only its reference. Select **Use for training** to train on the combined corpus. Keep the source files available and unchanged until the run ends. **Pre-generate corpus** exports a UTF-8 `.txt` file in byte mode or a binary `.ita2` file in ITA2 mode. The binary file stores one 5-bit ITA2 code per byte (values 0–31), starts in Letters mode, and approximates characters when possible (for example, `é` becomes `E` and `—` becomes `-`). It uses `?` for characters without a supported approximation. Add it through **Input Data** and select ITA2 to train from its codes directly. You can combine it with text files or other `.ita2` files.
+1. **Training data.** Use the built-in harbor story, paste up to 2 MiB of text, or open **Input Data** to add files and folders. Folders include supported files in their subfolders. The list is saved between launches, and removing an entry removes only its reference. Select **Use for training** to train on the combined corpus. Keep the source files available and unchanged until the run ends. **Pre-generate corpus** exports a UTF-8 `.txt` file in byte mode, a binary `.ita2` file in ITA2 mode, or a packed `.tp4` file in Toki Pona mode. The ITA2 file stores one 5-bit ITA2 code per byte (values 0–31), starts in Letters mode, and approximates characters when possible (for example, `é` becomes `E` and `—` becomes `-`). It uses `?` for characters without a supported approximation. Add it through **Input Data** and select ITA2 to train from its codes directly. You can combine it with text files or other `.ita2` files.
 2. **Model settings.** Choose Practice (189,504 parameters), Tiny (2,889,344 parameters), Small, Small Draft, Medium, Large, or Custom. The picker shows total and active parameters, layer count, and expert routing for each preset, plus suggested CPU core and RAM requirements. These RAM estimates include FP64 model and optimizer state with room for training scratch space; actual needs vary with context length and batch size. A GPU is optional. Custom lets you set model width, layer count, routed expert count, and experts selected per token; its parameter and hardware details update with your choices. Adjust training steps, context length, batch size, learning rate, and seed as needed.
 3. **Train.** Watch loss, throughput, and time spent importing, scanning, setting up the model, training, and validating. Leave **Validate every N steps** blank for automatic validation, or set a step interval. Studio always validates on the first and final steps of a completed run. For longer runs, try increasing **Excerpts per step** and compare training throughput and memory use.
 4. **Results.** Completed checkpoints are saved locally, and the studio can generate a continuation from a prompt.
 
-To extend an existing corpus, select the new files or folders in **Input Data**, then choose **Append to corpus…**. Pick an existing UTF-8 `.txt` file in byte mode or a binary `.ita2` file in ITA2 mode. Studio writes the selected sources to the end of that file in place.
+To extend an existing corpus, select the new files or folders in **Input Data**, then choose **Append to corpus…**. Pick an existing UTF-8 `.txt` file in byte mode, a binary `.ita2` file in ITA2 mode, or a packed `.tp4` file in Toki Pona mode. Studio writes the selected sources to the end of that file in place.
 
 Studio imports these training sources locally.
 

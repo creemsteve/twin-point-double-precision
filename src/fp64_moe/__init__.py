@@ -12,13 +12,14 @@ from .speculative import (
     SpeculativeStats,
     autoregressive_generate,
 )
-from .tokenizer import ByteTokenizer, ITA2Tokenizer, create_tokenizer
+from .tokenizer import ByteTokenizer, ITA2Tokenizer, TokiPonaTokenizer, create_tokenizer
 from .train import FP64AdamW, TrainStepResult, compute_kl_distillation_loss, train_step
 
 __all__ = [
     "BACKEND",
     "ByteTokenizer",
     "ITA2Tokenizer",
+    "TokiPonaTokenizer",
     "create_tokenizer",
     "FP64AdamW",
     "FP64MoELayer",

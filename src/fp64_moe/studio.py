@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from .backend import backend_info
 from .config import ModelConfig, MoEConfig, Precision
 from .input_formats import (
-    COMPRESSED_SUFFIXES, DOCUMENT_SUFFIXES, ITA2_SUFFIX, extract_text, is_supported_input, unicode_bom,
+    BINARY_CORPUS_SUFFIXES, COMPRESSED_SUFFIXES, DOCUMENT_SUFFIXES, ITA2_SUFFIX, extract_text, is_supported_input, unicode_bom,
 )
 from .model import FP64MoETransformer
 from .ops import cross_entropy_loss
@@ -41,6 +41,7 @@ from .tokenizer import (
     ITA2_CODE_OFFSET, ITA2_FIGURES_SHIFT, ITA2_LETTERS_SHIFT, ITA2_VOCAB_SIZE,
     ITA2Tokenizer, TokenizerName, create_tokenizer,
 )
+from .toki_pona import TOKI_PONA_SUFFIX, TP4TokenReader, TP4Writer, encode_codes, iter_tp4_codes
 from .train import FP64AdamW, train_step
 
 MAX_DATA_BYTES = 2 * 1024 * 1024
@@ -82,6 +83,18 @@ Late at night a narrow boat crosses the bay. The lighthouse
 shows it the way between the rocks and the pier. The wind is
 quiet and the water is still. By morning the boat will be gone.
 """
+
+TOKI_PONA_SAMPLE = """tenpo suno la, jan li tawa telo.
+ona li lukin e tomo tawa lon telo.
+waso li tawa kon sewi. telo li tawa lili.
+jan li kute e kalama pi telo lili.
+
+tenpo pimeja la, jan li kama lon tomo.
+ona li toki e ni. telo li pona tawa mi.
+suno li weka. mun li lon sewi.
+jan li lape lon tomo ona.
+"""
+
 
 # The picker and training use the same byte vocabulary so their parameter counts agree.
 STUDIO_VOCAB_SIZE = 260
@@ -319,7 +332,7 @@ class _FileCorpus:
             seen.add(path)
             original = (path, before)
             with self._open_checked(path, before) as source:
-                if path.suffix.lower() != ITA2_SUFFIX and (
+                if path.suffix.lower() not in BINARY_CORPUS_SUFFIXES and (
                     path.suffix.lower() in DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES or unicode_bom(source.peek(4))
                 ):
                     cache_path = (self._pdf_cache_path(pdf_cache, path, before)
@@ -489,10 +502,10 @@ class _FileCorpus:
             self.position += count
         return bytes(result)
 
-    def ita2_spans(self) -> Iterator[tuple[int, int, Path]]:
-        """Locate raw ITA2 files in the combined stream, excluding separator bytes."""
+    def binary_spans(self, suffix: str) -> Iterator[tuple[int, int, Path]]:
+        """Locate binary files of one format in the combined stream, excluding separator bytes."""
         for start, (path, info) in zip(self.starts, self.sources):
-            if path.suffix.lower() == ITA2_SUFFIX:
+            if path.suffix.lower() == suffix:
                 yield start, start + info.st_size, path
 
     def validate(self, cancel: Event) -> None:
@@ -510,10 +523,12 @@ class _FileCorpus:
             self._cleanup.close()
 
 
-def _require_text_corpus(corpus: _FileCorpus) -> None:
-    binary = next(corpus.ita2_spans(), None)
-    if binary is not None:
-        raise ValueError(f"Select the ITA2 text encoding to use this corpus: {binary[2]}")
+def _require_matching_corpus(corpus: _FileCorpus, allowed_suffix: str = "") -> None:
+    for suffix, label in ((ITA2_SUFFIX, "ITA2"), (TOKI_PONA_SUFFIX, "Toki Pona")):
+        if suffix != allowed_suffix:
+            binary = next(corpus.binary_spans(suffix), None)
+            if binary is not None:
+                raise ValueError(f"Select the {label} text encoding to use this corpus: {binary[2]}")
 
 
 # The file stores standard code values. Only the model stream uses the vocabulary offset.
@@ -555,7 +570,7 @@ def _write_ita2_stream(data: BinaryIO | _FileCorpus, size: int, output: BinaryIO
             output.write(encoded.translate(_IDS_TO_ITA2) if raw else encoded)
             progress(scanned)
 
-    spans = data.ita2_spans() if isinstance(data, _FileCorpus) else ()
+    spans = data.binary_spans(ITA2_SUFFIX) if isinstance(data, _FileCorpus) else ()
     for start, end, path in spans:
         write_text(start)
         if start == end:
@@ -585,8 +600,56 @@ def _write_ita2_stream(data: BinaryIO | _FileCorpus, size: int, output: BinaryIO
     return output.tell()
 
 
+def _write_tp4_stream(data: BinaryIO | _FileCorpus, size: int, output: BinaryIO,
+                      cancel: Event, progress: Callable[[int], None]) -> tuple[int, int]:
+    """Build one packed frame from text and/or existing TP4 sources."""
+    writer = TP4Writer(output)
+    scanned = 0
+    has_content = False
+
+    def read(count: int) -> bytes:
+        nonlocal scanned
+        if cancel.is_set():
+            raise CancelledError
+        chunk = data.read(count)
+        if len(chunk) != count:
+            raise ValueError("The training file changed during the run. Choose a stable file and try again.")
+        scanned += count
+        return chunk
+
+    def write_text(end: int) -> None:
+        nonlocal has_content
+        # Preserve CRLF handling across chunk boundaries, including one-byte reads.
+        decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), translate=True)
+        while scanned < end:
+            offset = scanned
+            try:
+                text = decoder.decode(read(min(DATA_CHUNK_BYTES, end - scanned)), final=scanned == end)
+                writer.write_codes(encode_codes(text))
+            except ValueError as exc:
+                path = f" Affected file: {data.file_at(offset)}" if isinstance(data, _FileCorpus) else ""
+                raise ValueError(f"{exc}{path}") from exc
+            has_content = has_content or bool(text.strip())
+            progress(scanned)
+
+    spans = data.binary_spans(TOKI_PONA_SUFFIX) if isinstance(data, _FileCorpus) else ()
+    for start, end, path in spans:
+        write_text(start)
+        try:
+            for codes in iter_tp4_codes(read, end - start, DATA_CHUNK_BYTES):
+                writer.write_codes(codes)
+                has_content = has_content or bool(codes)
+                progress(scanned)
+        except ValueError as exc:
+            raise ValueError(f"{exc} Affected file: {path}") from exc
+    write_text(size)
+    if not has_content:
+        raise ValueError("Choose inputs that contain some text.")
+    return writer.count, writer.finish()
+
+
 def _append_corpus(staged: Path, destination: Path, corpus: _FileCorpus, written: int,
-                   cancel: Event, progress: Callable[[InputProgress], None], *, raw_ita2: bool) -> int:
+                   cancel: Event, progress: Callable[[InputProgress], None], *, suffix: str) -> int:
     if not destination.is_file():
         raise ValueError("Choose an existing corpus file to append to.")
 
@@ -611,14 +674,25 @@ def _append_corpus(staged: Path, destination: Path, corpus: _FileCorpus, written
         original = os.fstat(output.fileno())
         if any(os.path.samestat(original, source) for _, source in corpus.sources):
             raise ValueError("Choose a corpus destination outside the input files.")
-        if not raw_ita2 and unicode_bom(output.read(4)):
+        if suffix not in BINARY_CORPUS_SUFFIXES and unicode_bom(output.read(4)):
             raise ValueError("Choose an existing UTF-8 corpus to append to.")
         output.seek(0, os.SEEK_END)
         # New exports start in Letters mode. LF is valid in either mode, so reset
         # after the separator without scanning the existing binary corpus for shifts.
         separator = b""
-        if original.st_size:
-            separator = bytes([2, ITA2_LETTERS_SHIFT]) if raw_ita2 else b"\n"
+        if suffix == TOKI_PONA_SUFFIX:
+            # A separate newline frame keeps the preceding frame and its padding intact.
+            output.seek(0)
+            for _ in iter_tp4_codes(output.read, original.st_size, DATA_CHUNK_BYTES):
+                if cancel.is_set():
+                    raise CancelledError
+            frame = io.BytesIO()
+            writer = TP4Writer(frame)
+            writer.write_codes(encode_codes("\n"))
+            writer.finish()
+            separator = frame.getvalue()
+        elif original.st_size:
+            separator = bytes([2, ITA2_LETTERS_SHIFT]) if suffix == ITA2_SUFFIX else b"\n"
         total = len(separator) + written
         progress(InputProgress("appending", len(corpus.files), destination, 0, total))
         if cancel.is_set():
@@ -648,20 +722,22 @@ def _append_corpus(staged: Path, destination: Path, corpus: _FileCorpus, written
 def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
                   pdf_cache: Path, progress: Callable[[InputProgress], None],
                   tokenizer_name: str = "byte", append: bool = False) -> InputProgress:
-    """Write an ordered UTF-8 or binary ITA2 corpus, optionally appending in place."""
-    tokenizer = create_tokenizer(tokenizer_name)
-    raw_ita2 = isinstance(tokenizer, ITA2Tokenizer)
-    if (destination.suffix.lower() == ITA2_SUFFIX) != raw_ita2:
-        raise ValueError("Use the .ita2 extension for binary ITA2 corpora only.")
-    if append and not raw_ita2 and destination.suffix.lower() != ".txt":
+    """Write an ordered UTF-8, ITA2, or TP4 corpus, optionally appending in place."""
+    create_tokenizer(tokenizer_name)
+    binary_suffix = {"ita2": ITA2_SUFFIX, "toki-pona": TOKI_PONA_SUFFIX}.get(tokenizer_name)
+    suffix = destination.suffix.lower()
+    if binary_suffix is not None and suffix != binary_suffix:
+        raise ValueError(f"Use the {binary_suffix} extension for the selected encoding.")
+    if binary_suffix is None and suffix in BINARY_CORPUS_SUFFIXES:
+        raise ValueError("Choose a text extension for a UTF-8 corpus.")
+    if append and binary_suffix is None and suffix != ".txt":
         raise ValueError("Choose a UTF-8 .txt corpus to append to.")
     with closing(_FileCorpus(paths, cancel, pdf_cache=pdf_cache, progress=progress)) as corpus:
         if cancel.is_set():
             raise CancelledError
         if destination.resolve() in {path.resolve() for path, _ in corpus.sources}:
             raise ValueError("Choose a corpus destination outside the input files.")
-        if not raw_ita2:
-            _require_text_corpus(corpus)
+        _require_matching_corpus(corpus, suffix)
 
         def report(processed: int) -> None:
             progress(InputProgress("writing", len(corpus.files),
@@ -672,7 +748,9 @@ def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
             staged = Path(scratch) / "corpus.tmp"
             with staged.open("wb") as output:
                 report(0)
-                if raw_ita2:
+                if suffix == TOKI_PONA_SUFFIX:
+                    _, written = _write_tp4_stream(corpus, corpus.size, output, cancel, report)
+                elif suffix == ITA2_SUFFIX:
                     written = _write_ita2_stream(corpus, corpus.size, output, cancel, report, raw=True)
                 else:
                     decoder = codecs.getincrementaldecoder("utf-8")()
@@ -697,13 +775,13 @@ def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
             if cancel.is_set():
                 raise CancelledError
             if append:
-                written = _append_corpus(staged, destination, corpus, written, cancel, progress, raw_ita2=raw_ita2)
+                written = _append_corpus(staged, destination, corpus, written, cancel, progress, suffix=suffix)
             else:
                 staged.replace(destination)
         return InputProgress("complete", len(corpus.files), destination, written, written)
 
 
-def _read_windows(data: BinaryIO | _FileCorpus, token_offset: int,
+def _read_windows(data: BinaryIO | _FileCorpus | TP4TokenReader, token_offset: int,
                   starts: np.ndarray, window: int) -> np.ndarray:
     batch = np.empty((len(starts), window), dtype=np.int64)
     for index, start in enumerate(starts):
@@ -711,7 +789,7 @@ def _read_windows(data: BinaryIO | _FileCorpus, token_offset: int,
         excerpt = data.read(window)
         if len(excerpt) != window:
             raise ValueError("The training file changed during the run. Choose a stable file and try again.")
-        # UTF-8 bytes need the byte-token offset. The ITA2 spool already contains token IDs.
+        # UTF-8 bytes need the byte-token offset. Binary corpus readers return token IDs.
         batch[index] = np.frombuffer(excerpt, dtype=np.uint8).astype(np.int64) + token_offset
     return batch
 
@@ -758,7 +836,10 @@ class TrainingStudio:
             if not dataset:
                 raise ValueError("Add training files or folders in Input Data before training.")
         else:
-            source_text = SAMPLE_TEXT if settings.source == "sample" else settings.text
+            if settings.source == "sample":
+                source_text = TOKI_PONA_SAMPLE if settings.tokenizer == "toki-pona" else SAMPLE_TEXT
+            else:
+                source_text = settings.text
             if not source_text.strip():
                 raise ValueError("Add some text before training.")
             try:
@@ -866,20 +947,27 @@ class TrainingStudio:
              data: BinaryIO | _FileCorpus, size: int,
              cached_split: int | None = None) -> FP64MoETransformer | None:
         window = settings.context + 1
-        if settings.tokenizer == "ita2":
-            # Spool one ID per byte for random access without keeping the corpus in RAM.
+        if isinstance(data, _FileCorpus):
+            allowed = {"ita2": ITA2_SUFFIX, "toki-pona": TOKI_PONA_SUFFIX}.get(settings.tokenizer, "")
+            _require_matching_corpus(data, allowed)
+        if settings.tokenizer != "byte":
+            # Keep the corpus on disk. TP4 windows unpack only the bytes needed
+            # by the batch, even when a window starts on a low nibble.
             with tempfile.TemporaryFile() as tokens:
                 with self._time_stage(run, "scan"):
-                    token_count = self._encode_ita2_corpus(data, size, tokens, run)
+                    if settings.tokenizer == "ita2":
+                        token_count = self._encode_ita2_corpus(data, size, tokens, run)
+                    else:
+                        token_count = self._encode_corpus(data, size, tokens, run, "toki-pona")
                 if token_count is None or run.cancel.is_set():
                     return None
                 if token_count < 2 * window:
-                    raise ValueError(f"Add text or reduce context. This context needs at least {2 * window} ITA2 tokens.")
+                    label = "TP4" if settings.tokenizer == "toki-pona" else "ITA2"
+                    raise ValueError(f"Add text or reduce context. This context needs at least {2 * window} {label} tokens.")
                 split = min(token_count * 9 // 10, token_count - window)
-                return self._fit_windows(run, settings, tokens, token_count, split, token_offset=0)
+                source = TP4TokenReader(tokens, token_count) if settings.tokenizer == "toki-pona" else tokens
+                return self._fit_windows(run, settings, source, token_count, split, token_offset=0)
 
-        if isinstance(data, _FileCorpus):
-            _require_text_corpus(data)
         _check_dataset_size(size, window)
         with self._time_stage(run, "scan"):
             if cached_split is None:
@@ -898,16 +986,23 @@ class TrainingStudio:
 
     def _encode_ita2_corpus(self, data: BinaryIO | _FileCorpus, size: int,
                            tokens: BinaryIO, run: Run) -> int | None:
+        return self._encode_corpus(data, size, tokens, run, "ita2")
+
+    def _encode_corpus(self, data: BinaryIO | _FileCorpus, size: int, tokens: BinaryIO,
+                       run: Run, tokenizer: TokenizerName) -> int | None:
         def report(scanned: int) -> None:
             with self.lock:
                 run.scanned_bytes = scanned
 
         try:
+            if tokenizer == "toki-pona":
+                count, _ = _write_tp4_stream(data, size, tokens, run.cancel, report)
+                return count
             return _write_ita2_stream(data, size, tokens, run.cancel, report)
         except CancelledError:
             return None
 
-    def _fit_windows(self, run: Run, settings: TrainingSettings, data: BinaryIO | _FileCorpus,
+    def _fit_windows(self, run: Run, settings: TrainingSettings, data: BinaryIO | _FileCorpus | TP4TokenReader,
                      size: int, split: int, *, token_offset: int) -> FP64MoETransformer | None:
         window = settings.context + 1
         vocab_size = create_tokenizer(settings.tokenizer).vocab_size

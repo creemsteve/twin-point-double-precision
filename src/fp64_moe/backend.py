@@ -11,6 +11,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .cuda_backend import CudaGemm
+from .quantization import PackedInt4
 from .tpu_backend import TpuGemm
 
 Float64Array = NDArray[np.float64]
@@ -32,6 +33,7 @@ class BackendStatus:
     cuda_error: str | None = None
     tpu_device: int | None = None
     tpu_error: str | None = None
+    int4_cpu_kernel: bool = False
 
 
 class _FP64NativeBackend:
@@ -117,6 +119,13 @@ class _FP64NativeBackend:
         lib.fp64_gemm_nt.argtypes = [c_i64, c_i64, c_i64, c_dbl_p, c_dbl_p, c_dbl_p, c_int]
         lib.fp64_gemm_nt.restype = None
 
+        # A library built before INT4 support still runs through the integer fallback.
+        if hasattr(lib, "int4_dot_nt"):
+            byte_ptr = ctypes.POINTER(ctypes.c_uint8)
+            int_ptr = ctypes.POINTER(ctypes.c_int32)
+            lib.int4_dot_nt.argtypes = [c_i64, c_i64, c_i64, c_i64, byte_ptr, byte_ptr, int_ptr]
+            lib.int4_dot_nt.restype = None
+
         lib.fp64_rmsnorm_forward.argtypes = [
             c_i64,
             c_i64,
@@ -180,6 +189,7 @@ class _FP64NativeBackend:
             cuda_error=self._cuda_error,
             tpu_device=self._tpu.device if self._tpu is not None and not self._force_fallback else None,
             tpu_error=self._tpu_error,
+            int4_cpu_kernel=hasattr(self._lib, "int4_dot_nt"),
         )
 
     @property
@@ -309,6 +319,32 @@ class _FP64NativeBackend:
                 out += aa @ rhs
             else:
                 np.matmul(aa, rhs, out=out)
+        return out
+
+    def int4_dot_nt(self, a: PackedInt4, b: PackedInt4) -> NDArray[np.int32]:
+        """Multiply signed INT4 rows with exact INT32 accumulation."""
+        width = a.shape[-1]
+        if b.shape[-1] != width or a.log_unsigned or b.log_unsigned:
+            raise ValueError("INT4 dot products require signed rows of the same width")
+        if width > np.iinfo(np.int32).max // 49:
+            raise ValueError("INT4 dot product width exceeds the INT32 accumulation range")
+
+        kernel = getattr(self._lib, "int4_dot_nt", None)
+        if kernel is None:
+            return np.matmul(a.signed_levels(), b.signed_levels().swapaxes(-1, -2), dtype=np.int32)
+
+        batch = np.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+        m, n = a.shape[-2], b.shape[-2]
+        row_bytes = a.codes.shape[-1]
+        a_codes = np.ascontiguousarray(np.broadcast_to(a.codes, (*batch, m, row_bytes)))
+        b_codes = np.ascontiguousarray(np.broadcast_to(b.codes, (*batch, n, row_bytes)))
+        out = np.empty((*batch, m, n), dtype=np.int32)
+        kernel(
+            out.size // (m * n) if m and n else 0, m, n, row_bytes,
+            a_codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            b_codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
         return out
 
     def matmul(self, a: np.ndarray, b: np.ndarray, *, dtype: np.dtype | None = None) -> np.ndarray:
@@ -453,4 +489,5 @@ def backend_info() -> dict[str, Any]:
         "cuda_error": st.cuda_error,
         "tpu_device": st.tpu_device,
         "tpu_error": st.tpu_error,
+        "int4_cpu_kernel": st.int4_cpu_kernel,
     }

@@ -1,14 +1,43 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .backend import BACKEND, Float64Array
+from .quantization import PackedInt4, pack_int4, unpack_weight
 
 
 FloatArray = NDArray[np.float16 | np.float32 | np.float64]
+Weight = FloatArray | PackedInt4
+
+
+# The forward and backward pass share the same layer functions as inference.
+# Task-local dispatch keeps training from changing concurrent inference calls.
+_INT4_TRAINING = ContextVar("int4_training", default=False)
+
+
+@contextmanager
+def int4_training_math(enabled: bool):
+    token = _INT4_TRAINING.set(enabled)
+    try:
+        yield
+    finally:
+        _INT4_TRAINING.reset(token)
+
+
+def _training_dot_nt(a: FloatArray, b: Weight) -> FloatArray:
+    lhs = pack_int4(a)
+    rhs = b if isinstance(b, PackedInt4) else pack_int4(b)
+    result = BACKEND.int4_dot_nt(lhs, rhs).astype(np.float32)
+    # Each output has one scale per operand row. Restore the units after the
+    # integer accumulation, before FP32 nonlinearities and residuals.
+    result *= lhs.peaks / np.float32(7)
+    result *= rhs.peaks.swapaxes(-1, -2) / np.float32(7)
+    return result
 
 
 def as_fp64(arr: np.ndarray | list | float) -> Float64Array:
@@ -28,26 +57,35 @@ def _compute_dtype(*arrays: FloatArray) -> np.dtype:
     return np.result_type(np.float32, *(a.dtype for a in arrays))
 
 
-def matmul(a: FloatArray, b: FloatArray) -> FloatArray:
-    """Dispatch model matrix products in FP64 or FP32 compute precision."""
+def matmul(a: FloatArray, b: Weight) -> FloatArray:
+    """Dispatch model matrix products in the active compute precision."""
+    b = unpack_weight(b)
+    if _INT4_TRAINING.get():
+        # Pack along the contracted dimension. In backward products with a
+        # stored weight, transposition changes which elements share a scale.
+        return _training_dot_nt(a, b.swapaxes(-1, -2))
     return BACKEND.matmul(a, b, dtype=_compute_dtype(a, b))
 
 
 def linear_forward(
     x: FloatArray,
-    weight: FloatArray,
+    weight: Weight,
     bias: FloatArray | None = None,
 ) -> FloatArray:
     """Compute y = x @ weight.T (+ bias) in the selected compute dtype."""
-    dtype = _compute_dtype(x, weight) if bias is None else _compute_dtype(x, weight, bias)
     orig_shape = x.shape
     in_dim = orig_shape[-1]
     out_dim = weight.shape[0]
     if weight.shape[1] != in_dim:
         raise ValueError(f"Linear weight shape {weight.shape} incompatible with input {orig_shape}")
     rows = x.size // in_dim
-    x2d = np.ascontiguousarray(x.reshape(rows, in_dim), dtype=dtype)
-    out = BACKEND.gemm_nt(x2d, weight, dtype=dtype)
+    x2d = x.reshape(rows, in_dim)
+    if _INT4_TRAINING.get():
+        out = _training_dot_nt(x2d, weight)
+    else:
+        weight = unpack_weight(weight)
+        dtype = _compute_dtype(x, weight) if bias is None else _compute_dtype(x, weight, bias)
+        out = BACKEND.gemm_nt(x2d, weight, dtype=dtype)
     if bias is not None:
         out += bias[None, :]
     return out.reshape(*orig_shape[:-1], out_dim)
@@ -55,9 +93,10 @@ def linear_forward(
 
 def rmsnorm_forward(
     x: FloatArray,
-    weight: FloatArray,
+    weight: Weight,
     eps: float = 1e-12,
 ) -> tuple[FloatArray, FloatArray]:
+    weight = unpack_weight(weight)
     dtype = _compute_dtype(x, weight)
     if dtype == np.float64:
         return BACKEND.rmsnorm_forward(x, weight, eps)

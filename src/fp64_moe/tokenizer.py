@@ -5,8 +5,10 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 from unicodedata import category, normalize
 
+from .toki_pona import DIRECT, ESCAPE, PUNCTUATION, TOKI_PONA_VOCAB_SIZE, encode_codes
 
-TokenizerName = Literal["byte", "ita2"]
+
+TokenizerName = Literal["byte", "ita2", "toki-pona"]
 TOKENIZERS = get_args(TokenizerName)
 ITA2_VOCAB_SIZE = 36
 ITA2_CODE_OFFSET = 4
@@ -16,10 +18,10 @@ ITA2_FIGURES_SHIFT = 27
 
 @dataclass(frozen=True)
 class SpecialTokens:
-    pad_id: int = 0
-    bos_id: int = 1
-    eos_id: int = 2
-    unk_id: int = 3
+    pad_id: int | None = 0
+    bos_id: int | None = 1
+    eos_id: int | None = 2
+    unk_id: int | None = 3
 
 
 class Tokenizer:
@@ -28,16 +30,19 @@ class Tokenizer:
     vocab_size: int
 
     @property
-    def pad_token_id(self) -> int:
+    def pad_token_id(self) -> int | None:
         return self.special.pad_id
 
     @property
-    def bos_token_id(self) -> int:
+    def bos_token_id(self) -> int | None:
         return self.special.bos_id
 
     @property
-    def eos_token_id(self) -> int:
+    def eos_token_id(self) -> int | None:
         return self.special.eos_id
+
+    def encode(self, text: str, add_bos: bool = True, add_eos: bool = False) -> list[int]:
+        raise NotImplementedError
 
     def decoder(self, prompt_ids: Iterable[int] = ()) -> Callable[[list[int]], str]:
         """Create a decoder for the continuation of one prompt."""
@@ -218,11 +223,57 @@ class ITA2Tokenizer(Tokenizer):
         return self.decoder(skip_special_tokens=skip_special_tokens)(token_ids)
 
 
-def create_tokenizer(name: TokenizerName, vocab_size: int | None = None) -> ByteTokenizer | ITA2Tokenizer:
+class TokiPonaTokenizer(Tokenizer):
+    """Use TP4 nibbles directly as the 16 model token IDs."""
+
+    name = "toki-pona"
+    vocab_size = TOKI_PONA_VOCAB_SIZE
+
+    special = SpecialTokens(pad_id=None, bos_id=None, eos_id=None, unk_id=None)
+
+    def encode(self, text: str, add_bos: bool = True, add_eos: bool = False) -> list[int]:
+        if add_eos:
+            raise ValueError("TP4 has no standalone end-of-sequence token.")
+        codes = list(encode_codes(text))
+        # An empty generation prompt needs one context token. Nonempty prompts
+        # already contain context, and each of the 16 IDs belongs to the encoding.
+        return codes or ([DIRECT.index(" ")] if add_bos else [])
+
+    def decoder(self, prompt_ids: Iterable[int] = ()) -> Callable[[list[int]], str]:
+        escaped = False
+        for code in prompt_ids:
+            escaped = not escaped and code == ESCAPE
+
+        def decode_chunk(token_ids: list[int]) -> str:
+            nonlocal escaped
+            chars = []
+            for code in token_ids:
+                if escaped:
+                    if 0 <= code < len(PUNCTUATION):
+                        chars.append(PUNCTUATION[code])
+                    # An unconstrained model can generate a reserved suffix.
+                    escaped = False
+                elif code == ESCAPE:
+                    escaped = True
+                elif 0 <= code < len(DIRECT):
+                    chars.append(DIRECT[code])
+            return "".join(chars)
+
+        return decode_chunk
+
+    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+        return self.decoder()(token_ids)
+
+
+def create_tokenizer(name: TokenizerName, vocab_size: int | None = None) -> Tokenizer:
     if name == "byte":
         return ByteTokenizer(260 if vocab_size is None else vocab_size)
     if name == "ita2":
         if vocab_size is not None and vocab_size != ITA2_VOCAB_SIZE:
             raise ValueError(f"ITA2 requires a vocabulary of {ITA2_VOCAB_SIZE} tokens")
         return ITA2Tokenizer()
+    if name == "toki-pona":
+        if vocab_size is not None and vocab_size != TOKI_PONA_VOCAB_SIZE:
+            raise ValueError(f"Toki Pona requires a vocabulary of {TOKI_PONA_VOCAB_SIZE} tokens")
+        return TokiPonaTokenizer()
     raise ValueError(f"Unknown tokenizer: {name!r}")

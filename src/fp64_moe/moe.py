@@ -6,8 +6,9 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from .config import MoEConfig
-from .ops import FloatArray, linear_forward, matmul, silu_and_grad, softmax_forward, swiglu_forward
+from .config import MoEConfig, Precision
+from .ops import FloatArray, Weight, linear_forward, matmul, silu_and_grad, softmax_forward, swiglu_forward
+from .quantization import store_weight
 
 
 class SwiGLUFFN:
@@ -20,14 +21,20 @@ class SwiGLUFFN:
         init_std: float,
         rng: np.random.Generator,
         dtype: np.dtype | type = np.float64,
+        *,
+        precision: Precision = "fp64",
     ) -> None:
         self.hidden_dim = hidden_dim
         self.intermediate_dim = intermediate_dim
-        self.w_gate = rng.normal(0.0, init_std, (intermediate_dim, hidden_dim)).astype(dtype)
-        self.w_up = rng.normal(0.0, init_std, (intermediate_dim, hidden_dim)).astype(dtype)
-        self.w_down = rng.normal(0.0, init_std, (hidden_dim, intermediate_dim)).astype(dtype)
+        def weight(rows: int, columns: int) -> Weight:
+            values = rng.normal(0.0, init_std, (rows, columns)).astype(dtype)
+            return store_weight(values, precision)
 
-    def parameters(self) -> dict[str, FloatArray]:
+        self.w_gate = weight(intermediate_dim, hidden_dim)
+        self.w_up = weight(intermediate_dim, hidden_dim)
+        self.w_down = weight(hidden_dim, intermediate_dim)
+
+    def parameters(self) -> dict[str, Weight]:
         return {
             "w_gate": self.w_gate,
             "w_up": self.w_up,
@@ -103,27 +110,28 @@ class FP64MoELayer:
         init_std: float,
         rng: np.random.Generator,
         dtype: np.dtype | type = np.float64,
+        *,
+        precision: Precision = "fp64",
     ) -> None:
         self.hidden_dim = hidden_dim
         self.config = moe_config
         self.num_experts = moe_config.num_experts
         self.top_k = moe_config.num_experts_per_tok
 
-        self.router_w = rng.normal(0.0, init_std, (self.num_experts, hidden_dim)).astype(
-            dtype
-        )
+        router = rng.normal(0.0, init_std, (self.num_experts, hidden_dim)).astype(dtype)
+        self.router_w = store_weight(router, precision)
         self.experts = [
-            SwiGLUFFN(hidden_dim, moe_config.expert_hidden_dim, init_std, rng, dtype=dtype)
+            SwiGLUFFN(hidden_dim, moe_config.expert_hidden_dim, init_std, rng, dtype=dtype, precision=precision)
             for _ in range(self.num_experts)
         ]
         shared_dim = moe_config.shared_expert_hidden_dim or moe_config.expert_hidden_dim
         self.shared_experts = [
-            SwiGLUFFN(hidden_dim, shared_dim, init_std, rng, dtype=dtype)
+            SwiGLUFFN(hidden_dim, shared_dim, init_std, rng, dtype=dtype, precision=precision)
             for _ in range(moe_config.num_shared_experts)
         ]
 
-    def parameters(self) -> dict[str, FloatArray]:
-        params: dict[str, FloatArray] = {"router_w": self.router_w}
+    def parameters(self) -> dict[str, Weight]:
+        params: dict[str, Weight] = {"router_w": self.router_w}
         for idx, exp in enumerate(self.experts):
             for k, v in exp.parameters().items():
                 params[f"experts.{idx}.{k}"] = v
@@ -291,7 +299,8 @@ class FP64MoELayer:
         for e_idx, exp in enumerate(self.experts):
             if e_idx not in expert_states:
                 for k, p in exp.parameters().items():
-                    grads[f"experts.{e_idx}.{k}"] = np.zeros_like(p, dtype=x_2d.dtype)
+                    # Packed expert weights expose their logical shape through the wrapper.
+                    grads[f"experts.{e_idx}.{k}"] = np.zeros(p.shape, dtype=x_2d.dtype)
                 continue
             tok_pos, slot_pos, y_e, st_e = expert_states[e_idx]
             d_out_tok = d_out_2d[tok_pos]

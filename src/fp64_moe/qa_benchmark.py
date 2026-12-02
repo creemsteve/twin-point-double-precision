@@ -335,6 +335,8 @@ def generate_predictions(
     progress: Callable[[int, int], None] | None = None,
 ) -> tuple[dict[str, Prediction], int]:
     """Run greedy FP64 generation and count prompts with truncated input."""
+    if model.config.tokenizer == "toki-pona":
+        raise ValueError("QuAC and TriviaQA generation require a tokenizer that supports the benchmark prompts.")
     # ITA2 can add one shift per character. Budget conservatively for both.
     budget = model.config.max_seq_len - max_new_tokens - 1
     if model.config.tokenizer == "ita2":

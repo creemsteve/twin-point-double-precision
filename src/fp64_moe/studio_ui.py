@@ -19,11 +19,13 @@ from tkinter import filedialog, font, messagebox, ttk
 from .config import PRECISIONS
 from .tokenizer import TOKENIZERS, create_tokenizer
 from .input_formats import INPUT_SUFFIXES, ITA2_SUFFIX
+from .toki_pona import TOKI_PONA_SUFFIX
 from .qa_benchmark import evaluate_benchmark
 from .benchmark_results import save_benchmark_result
 from .studio import (
     PRESETS,
     SAMPLE_TEXT,
+    TOKI_PONA_SAMPLE,
     InputProgress,
     SampleRequest,
     TrainingSettings,
@@ -434,7 +436,7 @@ class TrainingWindow:
         ttk.Label(left, text="Training data", style="LayerHeading.TLabel").pack(anchor="w")
         source_row = ttk.Frame(left, style="Layer.TFrame")
         source_row.pack(fill="x", pady=(8, 8))
-        for label, value in (("Harbor sample", "sample"), ("Paste text", "custom"), ("Input Data", "file")):
+        for label, value in (("Sample text", "sample"), ("Paste text", "custom"), ("Input Data", "file")):
             ttk.Radiobutton(source_row, text=label, variable=self.source, value=value,
                             command=self._source_changed).pack(side="left", padx=(0, 12))
         # Keep both source controls in one container so changing source preserves section order.
@@ -462,9 +464,9 @@ class TrainingWindow:
         ttk.Label(left, text="Precision", style="FieldLabel.TLabel").pack(anchor="w", pady=(0, 6))
         self._input(left, self.precision, choices=PRECISIONS).pack(fill="x", pady=(0, 8))
         self.precision.trace_add("write", self._model_size_changed)
-        ttk.Label(left, text="Text encoding (byte or ITA2)", style="FieldLabel.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(left, text="Text encoding", style="FieldLabel.TLabel").pack(anchor="w", pady=(0, 6))
         self._input(left, self.tokenizer, choices=TOKENIZERS).pack(fill="x", pady=(0, 8))
-        self.tokenizer.trace_add("write", self._model_size_changed)
+        self.tokenizer.trace_add("write", self._tokenizer_changed)
 
         self.custom_frame = ttk.Frame(left, style="Layer.TFrame")
         self._custom_field(self.custom_frame, "Model width", self.custom_hidden_dim, ("64", "128", "256"), 0)
@@ -671,8 +673,10 @@ class TrainingWindow:
         if not paths or self.corpus_cancel is not None:
             return
         tokenizer_name = self.tokenizer.get()
-        suffix = ITA2_SUFFIX if tokenizer_name == "ita2" else ".txt"
-        label = "Binary ITA2" if tokenizer_name == "ita2" else "UTF-8 text"
+        suffix, label = {
+            "ita2": (ITA2_SUFFIX, "Binary ITA2"),
+            "toki-pona": (TOKI_PONA_SUFFIX, "Packed Toki Pona"),
+        }.get(tokenizer_name, (".txt", "UTF-8 text"))
         filetypes = ((label, f"*{suffix}"),)
         if append:
             destination = filedialog.askopenfilename(parent=self.root, title="Choose a training corpus to append to",
@@ -807,7 +811,7 @@ class TrainingWindow:
             ("NumPy BLAS", str(hw["numpy_blas"])),
         ))
         self._system_card(precision, "Compute profile", (
-            ("Model precision", "FP64, FP32, FP16, FP8, FP4, INT2, or INT1"),
+            ("Model precision", "FP64, FP32, FP16, FP8, FP4, INT4, INT2, or INT1"),
             ("Sampling dtype", "float64"),
             ("Model family", "Mixture of Experts transformer"),
         ))
@@ -1234,7 +1238,14 @@ class TrainingWindow:
             detail += f"\n{hardware_guidance(total, self.precision.get())}"
         if self.tokenizer.get() == "ita2":
             detail += "\nITA2 uses uppercase and approximates accents and punctuation. Unmapped characters appear as � in model text or ? in binary exports."
+        elif self.tokenizer.get() == "toki-pona":
+            detail += "\nTP4 packs 16 token IDs. Use Toki Pona text or a .tp4 corpus."
         self.model_detail.set(detail)
+
+    def _tokenizer_changed(self, *_: str) -> None:
+        self._model_size_changed()
+        if self.source.get() == "sample":
+            self._source_changed()
 
     def _source_changed(self) -> None:
         mode = self.source.get()
@@ -1246,8 +1257,9 @@ class TrainingWindow:
             self.data_editor.pack(fill="x")
             if mode == "sample":
                 self.data_text.delete("1.0", "end")
-                self.data_text.insert("1.0", SAMPLE_TEXT)
-            elif self.data_text.get("1.0", "end-1c").strip() == SAMPLE_TEXT.strip():
+                sample = TOKI_PONA_SAMPLE if self.tokenizer.get() == "toki-pona" else SAMPLE_TEXT
+                self.data_text.insert("1.0", sample)
+            elif self.data_text.get("1.0", "end-1c").strip() in (SAMPLE_TEXT.strip(), TOKI_PONA_SAMPLE.strip()):
                 self.data_text.delete("1.0", "end")
 
     def _settings(self) -> TrainingSettings:

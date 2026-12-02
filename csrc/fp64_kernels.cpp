@@ -42,6 +42,34 @@ int fp64_has_accelerate() {
     return FP64_HAS_ACCELERATE;
 }
 
+// Exact dot products of signed nibbles. Rows are high-nibble first with
+// a zero low nibble at odd widths. Scales are applied outside the integer kernel.
+void int4_dot_nt(
+    int64_t batches,
+    int64_t m,
+    int64_t n,
+    int64_t row_bytes,
+    const uint8_t* a,
+    const uint8_t* b,
+    int32_t* out
+) {
+    auto signed_nibble = [](uint8_t nibble) { return static_cast<int>(nibble ^ 8) - 8; };
+    for (int64_t batch = 0; batch < batches; ++batch) {
+        for (int64_t i = 0; i < m; ++i) {
+            const uint8_t* a_row = a + (batch * m + i) * row_bytes;
+            for (int64_t j = 0; j < n; ++j) {
+                const uint8_t* b_row = b + (batch * n + j) * row_bytes;
+                int32_t dot = 0;
+                for (int64_t k = 0; k < row_bytes; ++k) {
+                    dot += signed_nibble(a_row[k] >> 4) * signed_nibble(b_row[k] >> 4);
+                    dot += signed_nibble(a_row[k] & 15) * signed_nibble(b_row[k] & 15);
+                }
+                out[(batch * m + i) * n + j] = dot;
+            }
+        }
+    }
+}
+
 // Neumaier compensated summation (improved Kahan-Babuska).
 double fp64_neumaier_sum(const double* x, int64_t n) {
     double sum = 0.0;

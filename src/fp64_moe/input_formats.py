@@ -22,6 +22,7 @@ from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
 from .input_conversion import CONVERTER_SUFFIXES, converted_input, ocr_pdf
+from .toki_pona import TOKI_PONA_SUFFIX
 
 
 class _HTMLText(HTMLParser):
@@ -405,7 +406,8 @@ COMPRESSED_SUFFIXES = frozenset(_COMPRESSION)
 _COLUMNAR_SUFFIXES = frozenset({".parquet", ".arrow", ".feather", ".ipc"})
 DOCUMENT_SUFFIXES = frozenset(_EXTRACTORS) | CONVERTER_SUFFIXES | _COLUMNAR_SUFFIXES | {".pdf", ".zim"}
 ITA2_SUFFIX = ".ita2"
-INPUT_SUFFIXES = TEXT_SUFFIXES | DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES | {ITA2_SUFFIX}
+BINARY_CORPUS_SUFFIXES = frozenset({ITA2_SUFFIX, TOKI_PONA_SUFFIX})
+INPUT_SUFFIXES = TEXT_SUFFIXES | DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES | BINARY_CORPUS_SUFFIXES
 
 
 def is_compressed_text(path: Path) -> bool:
@@ -413,7 +415,7 @@ def is_compressed_text(path: Path) -> bool:
 
 
 def is_supported_input(path: Path) -> bool:
-    return path.suffix.lower() in DOCUMENT_SUFFIXES | TEXT_SUFFIXES | {ITA2_SUFFIX} or is_compressed_text(path)
+    return path.suffix.lower() in DOCUMENT_SUFFIXES | TEXT_SUFFIXES | BINARY_CORPUS_SUFFIXES or is_compressed_text(path)
 
 
 def _parts(path: Path, source: BinaryIO, suffix: str, cancel: Event) -> Iterator[str]:
