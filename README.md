@@ -41,7 +41,9 @@ fp64-moe serve --host 0.0.0.0 --port 8000 --preset tiny
 
 ### Google Colab
 
-Upload [`train_and_benchmark.ipynb`](notebooks/train_and_benchmark.ipynb) through **File → Upload notebook** in Google Colab. On a standard CPU runtime, run the cells in order to train a target and draft model, compare decoding latency and throughput across draft depths, and export both checkpoints and a JSON report. Use the forms to change training settings, supply a UTF-8 text file, or benchmark another prompt with the same trained weights.
+Upload [`train_and_benchmark.ipynb`](notebooks/train_and_benchmark.ipynb) through **File → Upload notebook** in Google Colab. To use an L4 or another NVIDIA GPU, select it under **Runtime → Change runtime type**. The install cell defaults to `auto` and verifies CUDA/cuBLAS matrix products when it detects a GPU. Select `cuda` to require the GPU or `cpu` to use NumPy. FP64 remains the default precision.
+
+Run the cells in order to train a target and draft model, compare decoding latency and throughput across draft depths, and export both checkpoints and a JSON report. The report records the training and decoding matrix backends. Model parameters, KV caches, and optimizer state stay in system RAM, and packed INT4 training runs on the CPU. Use the forms to change training settings, supply a UTF-8 text file, or benchmark another prompt with the same trained weights.
 
 ## Model Precision
 
@@ -161,7 +163,7 @@ FP64 is the default. On a TPU runtime, pass `--precision fp32` to accelerate mod
 
 ### NVIDIA GPUs on Linux
 
-Select a GPU runtime and make its CUDA runtime and cuBLAS shared libraries visible to the Linux dynamic loader. If the runtime installs the libraries in a nonstandard directory, add that directory to `LD_LIBRARY_PATH` before launching Python.
+Select a GPU runtime with CUDA and cuBLAS shared libraries. Twin Point checks the Linux dynamic loader, the default CUDA toolkit directory, and NVIDIA wheels installed in the Python environment. For other library directories, set `LD_LIBRARY_PATH` before launching Python.
 
 ```bash
 # Adjust the path if the libraries are installed elsewhere.

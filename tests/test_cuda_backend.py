@@ -1,12 +1,41 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from fp64_moe import BACKEND
-from fp64_moe import backend
+from fp64_moe import backend, cuda_backend
+
+
+@pytest.mark.parametrize(("major", "wheel_dir"), [(12, "cublas"), (13, "cu13")])
+def test_load_cuda_library_from_nvidia_wheel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, major: int, wheel_dir: str,
+) -> None:
+    library_dir = tmp_path / "nvidia" / wheel_dir / "lib"
+    library_dir.mkdir(parents=True)
+    name = f"libcublas.so.{major}"
+    dependency = f"libcublasLt.so.{major}"
+    for filename in (name, dependency):
+        (library_dir / filename).touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    # Simulate a notebook where the loader can only see wheel libraries by absolute path.
+    loads = []
+
+    def load(path: str) -> str:
+        if path not in {str(library_dir / name), str(library_dir / dependency)}:
+            raise OSError(f"Unable to load {path}")
+        loads.append(path)
+        return path
+
+    monkeypatch.setattr(cuda_backend.ct, "CDLL", load)
+    assert cuda_backend._load_cuda_library(name, "cublas", major, dependencies=(dependency,)) == str(
+        library_dir / name
+    )
+    assert loads == [str(library_dir / dependency), str(library_dir / name)]
 
 
 def test_unavailable_cuda_reports_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

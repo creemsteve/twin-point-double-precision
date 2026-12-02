@@ -7,6 +7,7 @@ import math
 import sys
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import Lock
 from weakref import finalize
 
@@ -20,6 +21,36 @@ _OP_T = 1
 _SCRATCH_ALIGNMENT = 256
 _SCRATCH_CACHE_LIMIT = 64 * 1024 * 1024
 _SCALARS = {np.dtype(np.float64): ct.c_double, np.dtype(np.float32): ct.c_float}
+
+
+def _load_cuda_library(
+    name: str, component: str, major: int, *, dependencies: tuple[str, ...] = (),
+) -> ct.CDLL:
+    try:
+        return ct.CDLL(name)
+    except OSError as exc:
+        last_error = exc
+
+    # A running notebook cannot update the dynamic loader's search path with
+    # os.environ. Try the toolkit and NVIDIA wheel locations by absolute path.
+    directories = [Path("/usr/local/cuda/lib64")]
+    for entry in map(Path, sys.path):
+        if entry.is_absolute():
+            directories.extend((entry / f"nvidia/cu{major}/lib", entry / f"nvidia/{component}/lib"))
+    for directory in directories:
+        path = directory / name
+        if not path.is_file():
+            continue
+        try:
+            # Load siblings that may be outside the loader's search path as well.
+            for dependency in dependencies:
+                sibling = directory / dependency
+                if sibling.is_file():
+                    ct.CDLL(str(sibling))
+            return ct.CDLL(str(path))
+        except OSError as exc:
+            last_error = exc
+    raise last_error
 
 
 def _bind(library, name, argtypes, restype=ct.c_int):
@@ -65,8 +96,11 @@ class CudaGemm:
         raise RuntimeError("; ".join(failures))
 
     def _initialize(self, major: int, runtime_version: str) -> None:
-        runtime = ct.CDLL(f"libcudart.so.{runtime_version}")
-        blas = ct.CDLL(f"libcublas.so.{major}")
+        runtime = _load_cuda_library(f"libcudart.so.{runtime_version}", "cuda_runtime", major)
+        blas = _load_cuda_library(
+            f"libcublas.so.{major}", "cublas", major,
+            dependencies=(f"libnvJitLink.so.{major}", f"libcublasLt.so.{major}"),
+        )
         pointer, integer = ct.c_void_p, ct.c_int
         self._set_device = _bind(runtime, "cudaSetDevice", [integer])
         self._error_string = _bind(runtime, "cudaGetErrorString", [integer], ct.c_char_p)
