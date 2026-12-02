@@ -13,7 +13,8 @@ A modular foundation for training, analyzing, and serving **FP64 (`float64`) Mix
 
 - **`csrc/fp64_kernels.cpp`** (`_libfp64_kernels.so`): C++20 AVX2+FMA (`_mm256_fmadd_pd`) kernels for blocked `gemm` / `gemm_nt`, Neumaier sum, `Dot2`, compensated RMSNorm, compensated Softmax, SwiGLU, and half-split RoPE.
 - **`src/fp64_moe/backend.py` & `ops.py`**: `ctypes` native kernel bridge with automatic NumPy `float64` fallback and `FP64PrecisionTracker`.
-- **`src/fp64_moe/cuda_backend.py`**: Optional Linux cuBLAS backend for native FP64 matrix multiplication.
+- **`src/fp64_moe/cuda_backend.py`**: Optional Linux cuBLAS backend for FP64 and FP32 matrix products.
+- **`src/fp64_moe/tpu_backend.py`**: Optional JAX backend for FP32 matrix products on Google Cloud TPUs.
 - **`src/fp64_moe/attention.py` & `kv_cache.py`**: Grouped-Query Attention with FP64 RoPE, causal masking for multi-token verification, and pre-allocated `KVCache` with $O(1)$ rollback (`truncate`).
 - **`src/fp64_moe/moe.py`**: Sparse Top-K MoE layer with DeepSeekMoE-style always-active shared experts, optional capacity-factor dropping, Switch load-balancing auxiliary loss, and router z-loss.
 - **`src/fp64_moe/model.py` & `train.py`**: `FP64MoETransformer` with checkpoint save/load (`weights_fp64.npz` + `config.json`), `FP64AdamW`, and KL distillation loss (`compute_kl_distillation_loss`).
@@ -78,23 +79,54 @@ In Python, pass `precision="fp32"` to `ModelConfig` or a preset such as
 `config.json`. Older checkpoints default to FP64. Supply `--precision` or
 `load_checkpoint(path, precision="fp16")` to convert checkpoint weights on load.
 
-## Native CUDA FP64 on Linux
+## GPU and TPU acceleration
 
-Install the NVIDIA driver and matching CUDA runtime and cuBLAS libraries, then make those libraries visible to the Linux dynamic loader. The backend can load CUDA 11, 12, or 13. For a Tesla K80 (Kepler, compute capability 3.7), use CUDA **11.4** with the **R470** driver. [NVIDIA R470 release notes](https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-470-82-00/index.html) · [NVIDIA architecture compatibility matrix](https://docs.nvidia.com/datacenter/tesla/drivers/latest/cuda-toolkit-driver-and-architecture-matrix.html)
+| Hardware | Matrix compute | Runtime |
+| --- | --- | --- |
+| CPU | FP64, FP32 | NumPy and optional native CPU kernels |
+| G4 (RTX PRO 6000 Blackwell) | FP64, FP32 | CUDA 12.8 or newer |
+| A100, L4, T4, H100 | FP64, FP32 | CUDA 12 or 13 with a compatible driver |
+| TPU v5e-1, v6e-1 | FP32 | JAX with libtpu |
+
+FP64 is the default. On a TPU runtime, pass `--precision fp32` to accelerate model matrix products, or set `precision="fp32"` in a Python model config. The model's other lower-precision modes also use the FP32 path. FP64 models stay on the CPU when only a TPU is selected. The [Google Cloud GPU list](https://docs.cloud.google.com/compute/docs/gpus), [NVIDIA CUDA architecture matrix](https://docs.nvidia.com/datacenter/tesla/drivers/latest/cuda-toolkit-driver-and-architecture-matrix.html), and [JAX precision guide](https://docs.jax.dev/en/latest/201/precision.html) describe the hardware and runtime requirements.
+
+### NVIDIA GPUs on Linux
+
+Select a GPU runtime and make its CUDA runtime and cuBLAS shared libraries visible to the Linux dynamic loader. If the runtime installs the libraries in a nonstandard directory, add that directory to `LD_LIBRARY_PATH` before launching Python.
 
 ```bash
-# If the CUDA libraries are outside the loader's standard paths, add their directory.
-export LD_LIBRARY_PATH="/usr/local/cuda-11.4/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Adjust the path if the libraries are installed elsewhere.
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export FP64_MOE_CUDA_DEVICE=0
 fp64-moe info
-fp64-moe serve --preset tiny
+fp64-moe benchmark --preset tiny --precision fp32
 ```
 
-`info` reports the active `cuda_device` (indexed after `CUDA_VISIBLE_DEVICES`). If CUDA initialization fails, `cuda_error` explains the failure and matrix products use the CPU. Set `FP64_MOE_DISABLE_NATIVE=1` to force NumPy. The CUDA backend loads the installed libraries directly, so it needs neither `nvcc` nor a Python GPU package.
+`cuda_device` is indexed after `CUDA_VISIBLE_DEVICES`. The backend also tries CUDA 11 for older hardware such as the Tesla K80 with CUDA 11.4 and the R470 driver. It loads the installed libraries directly and works without `nvcc` or a Python GPU package. [NVIDIA R470 release notes](https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-470-82-00/index.html)
 
-cuBLAS runs projection, attention, and gradient matrix products in FP64. It reuses a device workspace for matrix products that fit within 64 MiB, including alignment. Parameters, KV caches, and optimizer state live in host memory. Matrix products transfer their inputs and outputs, and the remaining operations run on the CPU. Transfer overhead can outweigh GPU compute gains on small workloads.
+### Google Cloud TPUs
 
-Run `FP64_MOE_CUDA_DEVICE=0 python3 -m pytest -q tests/test_cuda_backend.py` to check CUDA matrix-product parity. Build the CPU kernels with `make kernels` before running the full suite on the same host.
+On a v5e-1 or v6e-1 runtime, install the TPU extra from the repository root. The device index refers to the local devices reported by JAX. [JAX installation guide](https://docs.jax.dev/en/latest/installation.html#google-cloud-tpu)
+
+```bash
+python3 -m pip install '.[tpu]'
+export FP64_MOE_TPU_DEVICE=0
+fp64-moe info --precision fp32
+fp64-moe benchmark --preset tiny --precision fp32
+```
+
+The backend requests JAX's highest FP32 matrix-product precision on TPU. When both device variables are set, FP32 products prefer TPU and FP64 products use CUDA if available.
+
+### Check the active backend
+
+`fp64-moe info` and the server's `/health` report `cuda_device` and `tpu_device`. An initialization failure appears in `cuda_error` or `tpu_error` and execution continues using the available backend. Set `FP64_MOE_DISABLE_NATIVE=1` to force NumPy.
+
+Both accelerators handle projection, attention, and gradient matrix products. Parameters, KV caches, optimizer state, and speculative sampling live on the host. Each matrix product transfers its inputs and output, which can outweigh the compute gain on small workloads.
+
+```bash
+FP64_MOE_CUDA_DEVICE=0 python3 -m pytest -q tests/test_cuda_backend.py
+FP64_MOE_TPU_DEVICE=0 python3 -m pytest -q tests/test_tpu_backend.py
+```
 
 ## Question-answering benchmarks
 
@@ -125,7 +157,7 @@ The cross-platform desktop studio is written in Python and uses Tk's native widg
 
 Open the **Benchmarks** tab to evaluate QuAC or TriviaQA. Choose a labeled dataset and either a predictions file or a checkpoint folder. A checkpoint saved during the current Studio session is also available through **Use latest training checkpoint**. The tab starts with a limit of five QuAC dialogues or TriviaQA examples. Clear the limit to evaluate the full split. Reports and generated answers are saved automatically in the selected checkpoint folder; the export buttons can also save copies elsewhere.
 
-1. **Training data.** Use the built-in harbor story, paste up to 2 MiB of text, or open **Input Data** to add files and folders. Folders include supported files in their subfolders. The list is saved between launches, and removing an entry removes only its reference. Select **Use for training** to train on the combined corpus. Keep the source files available and unchanged until the run ends.
+1. **Training data.** Use the built-in harbor story, paste up to 2 MiB of text, or open **Input Data** to add files and folders. Folders include supported files in their subfolders. The list is saved between launches, and removing an entry removes only its reference. Select **Use for training** to train on the combined corpus. Keep the source files available and unchanged until the run ends. **Pre-generate corpus** exports a UTF-8 `.txt` file in byte mode or a binary `.ita2` file in ITA2 mode. The binary file stores one 5-bit ITA2 code per byte (values 0–31), starts in Letters mode, and approximates characters when possible (for example, `é` becomes `E` and `—` becomes `-`). It uses `?` for characters without a supported approximation. Add it through **Input Data** and select ITA2 to train from its codes directly. You can combine it with text files or other `.ita2` files.
 2. **Model settings.** Choose Practice (189,504 parameters), Tiny (2,889,344 parameters), Small, Small Draft, Medium, Large, or Custom. The picker shows total and active parameters, layer count, and expert routing for each preset, plus suggested CPU core and RAM requirements. These RAM estimates include FP64 model and optimizer state with room for training scratch space; actual needs vary with context length and batch size. A GPU is optional. Custom lets you set model width, layer count, routed expert count, and experts selected per token; its parameter and hardware details update with your choices. Adjust training steps, context length, batch size, learning rate, and seed as needed.
 3. **Train.** Watch loss, throughput, and time spent importing, scanning, setting up the model, training, and validating. Leave **Validate every N steps** blank for automatic validation, or set a step interval. Studio always validates on the first and final steps of a completed run. For longer runs, try increasing **Excerpts per step** and compare training throughput and memory use.
 4. **Results.** Completed checkpoints are saved locally, and the studio can generate a continuation from a prompt.

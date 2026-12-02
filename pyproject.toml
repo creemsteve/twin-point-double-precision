@@ -17,11 +17,14 @@ dependencies = [
     "defusedxml>=0.7.1",
     "openpyxl>=3.1",
     "pypdf>=6.0",
+    # PDF text extraction uses fontTools to decode CFF Type1 font encodings.
+    "fonttools>=4.0",
     "python-docx>=1.2",
     "python-pptx>=1.0",
 ]
 
 [project.optional-dependencies]
+tpu = ["jax[tpu]>=0.4.38"]
 columnar = ["pyarrow>=18"]
 zim = ["libzim>=4.1"]
 dev = [

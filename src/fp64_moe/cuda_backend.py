@@ -75,9 +75,7 @@ class CudaGemm:
         self._copy = _bind(runtime, "cudaMemcpy", [pointer, pointer, ct.c_size_t, integer])
         create = _bind(blas, "cublasCreate_v2", [ct.POINTER(pointer)])
         self._destroy = _bind(blas, "cublasDestroy_v2", [pointer])
-        self._dgemm = _bind(
-            blas, "cublasDgemm_v2", self._gemm_signature(ct.c_double)
-        )
+        self._dgemm = _bind(blas, "cublasDgemm_v2", self._gemm_signature(ct.c_double))
         self._dgemm_batched = _bind(blas, "cublasDgemmStridedBatched", self._gemm_signature(ct.c_double, batched=True))
         self._sgemm = _bind(blas, "cublasSgemm_v2", self._gemm_signature(ct.c_float))
         self._sgemm_batched = _bind(blas, "cublasSgemmStridedBatched", self._gemm_signature(ct.c_float, batched=True))
@@ -90,7 +88,10 @@ class CudaGemm:
             # A handle alone does not prove that this cuBLAS version has a kernel for the device.
             for dtype in _SCALARS:
                 unit = np.ones((1, 1), dtype=dtype)
-                self.multiply(unit, unit, np.empty_like(unit))
+                result = np.empty_like(unit)
+                self.multiply(unit, unit, result)
+                if result.item() != 1.0:
+                    raise RuntimeError(f"cuBLAS {dtype} matrix product failed validation")
         except BaseException:
             _destroy_handle(
                 self._set_device, self._destroy, self._free, self.device, self._handle, self._scratch

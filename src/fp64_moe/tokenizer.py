@@ -3,11 +3,15 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Literal, get_args
+from unicodedata import category, normalize
 
 
 TokenizerName = Literal["byte", "ita2"]
 TOKENIZERS = get_args(TokenizerName)
 ITA2_VOCAB_SIZE = 36
+ITA2_CODE_OFFSET = 4
+ITA2_LETTERS_SHIFT = 31
+ITA2_FIGURES_SHIFT = 27
 
 
 @dataclass(frozen=True)
@@ -99,9 +103,43 @@ _ITA2_FIGURES = (
     "", "3", "\n", "-", " ", "'", "8", "7", "\r", "", "4", "", ",", "", ":", "(",
     "5", "+", ")", "2", "", "6", "0", "1", "9", "?", "", "", ".", "/", "=", "",
 )
-_ITA2_PUNCTUATION = {"’": "'", "−": "-", "–": "-"}
 _ITA2_MAPS = tuple({char: code for code, char in enumerate(table) if char}
                    for table in (_ITA2_LETTERS, _ITA2_FIGURES))
+_ITA2_CHARACTERS = _ITA2_MAPS[0].keys() | _ITA2_MAPS[1].keys()
+
+# These forms either lack a Unicode decomposition or need an ITA2 substitute.
+_ITA2_APPROXIMATIONS = {
+    "‘": "'", "’": "'", "“": "'", "”": "'", '"': "'",
+    "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-", "−": "-",
+    "!": ".", ";": ":", "…": "...", "⁄": "/",
+    "[": "(", "]": ")", "{": "(", "}": ")",
+    "×": "X", "÷": "/", "·": ".", "•": "-", "_": "-",
+    "Æ": "AE", "Œ": "OE", "Ø": "O", "Ł": "L", "Đ": "D", "Ð": "D",
+    "Þ": "TH", "ẞ": "SS",
+    "\t": " ", "\u2028": "\n", "\u2029": "\n",
+}
+
+
+def _approximate_ita2(char: str) -> str | None:
+    upper = char.upper()
+    if upper in _ITA2_CHARACTERS:
+        return upper
+    if upper in _ITA2_APPROXIMATIONS:
+        return _ITA2_APPROXIMATIONS[upper]
+
+    # Decompose each character independently so the result is stable across
+    # read boundaries, including when a combining accent arrives on its own.
+    parts = []
+    for part in normalize("NFKD", upper):
+        if category(part).startswith("M"):
+            continue
+        part = part.upper()
+        if part not in _ITA2_CHARACTERS:
+            part = _ITA2_APPROXIMATIONS.get(part, part)
+            if not all(symbol in _ITA2_CHARACTERS for symbol in part):
+                return None
+        parts.append(part)
+    return "".join(parts)
 
 
 class ITA2Tokenizer(Tokenizer):
@@ -109,27 +147,29 @@ class ITA2Tokenizer(Tokenizer):
 
     name = "ita2"
     vocab_size = ITA2_VOCAB_SIZE
-    _offset = 4
-    _letters = _offset + 31
-    _figures = _offset + 27
+    _offset = ITA2_CODE_OFFSET
+    _letters = _offset + ITA2_LETTERS_SHIFT
+    _figures = _offset + ITA2_FIGURES_SHIFT
 
-    def encode_chunk(self, text: str, figures: bool = False) -> tuple[list[int], bool]:
+    def encode_chunk(self, text: str, figures: bool = False, *,
+                     replace_with_question: bool = False) -> tuple[list[int], bool]:
         """Encode a text chunk and return the shift state for the next chunk."""
         tokens = []
         for char in text:
-            if "a" <= char <= "z":
-                char = char.upper()
-            # Accept common Unicode forms of ITA2 punctuation.
-            char = _ITA2_PUNCTUATION.get(char, char)
-            code = _ITA2_MAPS[figures].get(char)
-            if code is None:
-                code = _ITA2_MAPS[not figures].get(char)
-                if code is None:
+            approximation = _approximate_ita2(char)
+            if approximation is None:
+                if not replace_with_question:
                     tokens.append(self.special.unk_id)
                     continue
-                figures = not figures
-                tokens.append(self._figures if figures else self._letters)
-            tokens.append(self._offset + code)
+                # Binary ITA2 has no equivalent of the model's unknown token.
+                approximation = "?"
+            for symbol in approximation:
+                code = _ITA2_MAPS[figures].get(symbol)
+                if code is None:
+                    figures = not figures
+                    tokens.append(self._figures if figures else self._letters)
+                    code = _ITA2_MAPS[figures][symbol]
+                tokens.append(self._offset + code)
         return tokens, figures
 
     def encode(self, text: str, add_bos: bool = True, add_eos: bool = False) -> list[int]:

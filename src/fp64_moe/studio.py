@@ -31,11 +31,16 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from .backend import backend_info
 from .config import ModelConfig, MoEConfig, Precision
-from .input_formats import COMPRESSED_SUFFIXES, DOCUMENT_SUFFIXES, extract_text, is_supported_input, unicode_bom
+from .input_formats import (
+    COMPRESSED_SUFFIXES, DOCUMENT_SUFFIXES, ITA2_SUFFIX, extract_text, is_supported_input, unicode_bom,
+)
 from .model import FP64MoETransformer
 from .ops import cross_entropy_loss
 from .speculative import autoregressive_generate
-from .tokenizer import ITA2Tokenizer, TokenizerName, create_tokenizer
+from .tokenizer import (
+    ITA2_CODE_OFFSET, ITA2_FIGURES_SHIFT, ITA2_LETTERS_SHIFT, ITA2_VOCAB_SIZE,
+    ITA2Tokenizer, TokenizerName, create_tokenizer,
+)
 from .train import FP64AdamW, train_step
 
 MAX_DATA_BYTES = 2 * 1024 * 1024
@@ -314,7 +319,9 @@ class _FileCorpus:
             seen.add(path)
             original = (path, before)
             with self._open_checked(path, before) as source:
-                if path.suffix.lower() in DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES or unicode_bom(source.peek(4)):
+                if path.suffix.lower() != ITA2_SUFFIX and (
+                    path.suffix.lower() in DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES or unicode_bom(source.peek(4))
+                ):
                     cache_path = (self._pdf_cache_path(pdf_cache, path, before)
                                   if pdf_cache is not None and path.suffix.lower() == ".pdf" else None)
                     extracted = cache_path
@@ -482,6 +489,12 @@ class _FileCorpus:
             self.position += count
         return bytes(result)
 
+    def ita2_spans(self) -> Iterator[tuple[int, int, Path]]:
+        """Locate raw ITA2 files in the combined stream, excluding separator bytes."""
+        for start, (path, info) in zip(self.starts, self.sources):
+            if path.suffix.lower() == ITA2_SUFFIX:
+                yield start, start + info.st_size, path
+
     def validate(self, cancel: Event) -> None:
         for path, before in self.sources:
             if cancel.is_set():
@@ -497,42 +510,132 @@ class _FileCorpus:
             self._cleanup.close()
 
 
+def _require_text_corpus(corpus: _FileCorpus) -> None:
+    binary = next(corpus.ita2_spans(), None)
+    if binary is not None:
+        raise ValueError(f"Select the ITA2 text encoding to use this corpus: {binary[2]}")
+
+
+# The file stores standard code values. Only the model stream uses the vocabulary offset.
+_ITA2_TO_IDS = bytes.maketrans(bytes(range(32)), bytes(range(ITA2_CODE_OFFSET, ITA2_VOCAB_SIZE)))
+_IDS_TO_ITA2 = bytes.maketrans(bytes(range(ITA2_CODE_OFFSET, ITA2_VOCAB_SIZE)), bytes(range(32)))
+
+
+def _write_ita2_stream(data: BinaryIO | _FileCorpus, size: int, output: BinaryIO,
+                       cancel: Event, progress: Callable[[int], None], *, raw: bool = False) -> int:
+    """Convert text and existing ITA2 files to a continuous, bounded stream."""
+    tokenizer = ITA2Tokenizer()
+    figures = False
+    has_content = False
+    scanned = 0
+
+    def read_chunk(end: int) -> bytes:
+        nonlocal scanned
+        if cancel.is_set():
+            raise CancelledError
+        chunk = data.read(min(DATA_CHUNK_BYTES, end - scanned))
+        if not chunk:
+            raise ValueError("The training file changed during the run. Choose a stable file and try again.")
+        scanned += len(chunk)
+        return chunk
+
+    def write_text(end: int) -> None:
+        nonlocal figures, has_content
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        while scanned < end:
+            offset = scanned - len(decoder.getstate()[0])
+            try:
+                chunk = decoder.decode(read_chunk(end), final=scanned == end)
+            except UnicodeDecodeError as exc:
+                path = f" Affected file: {data.file_at(offset + exc.start)}" if isinstance(data, _FileCorpus) else ""
+                raise ValueError(f"Save the input as UTF-8 plain text and try again.{path}") from exc
+            has_content = has_content or bool(chunk.strip())
+            ids, figures = tokenizer.encode_chunk(chunk, figures, replace_with_question=raw)
+            encoded = bytes(ids)
+            output.write(encoded.translate(_IDS_TO_ITA2) if raw else encoded)
+            progress(scanned)
+
+    spans = data.ita2_spans() if isinstance(data, _FileCorpus) else ()
+    for start, end, path in spans:
+        write_text(start)
+        if start == end:
+            continue
+        # Each binary source begins in Letters mode. Keep its original codes and
+        # insert a reset when the preceding source left the stream in Figures mode.
+        if figures:
+            shift = bytes([ITA2_LETTERS_SHIFT])
+            output.write(shift if raw else shift.translate(_ITA2_TO_IDS))
+            figures = False
+        while scanned < end:
+            chunk = read_chunk(end)
+            if max(chunk) >= 32:
+                raise ValueError(f"Invalid ITA2 data in {path}. Expected one code (0–31) per byte.")
+            letters = chunk.rfind(bytes([ITA2_LETTERS_SHIFT]))
+            figures_shift = chunk.rfind(bytes([ITA2_FIGURES_SHIFT]))
+            if max(letters, figures_shift) >= 0:
+                figures = figures_shift > letters
+            output.write(chunk if raw else chunk.translate(_ITA2_TO_IDS))
+            has_content = True
+            progress(scanned)
+    write_text(size)
+    if cancel.is_set():
+        raise CancelledError
+    if not has_content or output.tell() == 0:
+        raise ValueError("Choose inputs that contain some text or ITA2 codes.")
+    return output.tell()
+
+
 def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
-                  pdf_cache: Path, progress: Callable[[InputProgress], None]) -> InputProgress:
-    """Write the same ordered UTF-8 bytes that file-based training reads."""
+                  pdf_cache: Path, progress: Callable[[InputProgress], None],
+                  tokenizer_name: str = "byte") -> InputProgress:
+    """Write an ordered UTF-8 or binary ITA2 corpus."""
+    tokenizer = create_tokenizer(tokenizer_name)
+    raw_ita2 = isinstance(tokenizer, ITA2Tokenizer)
+    if (destination.suffix.lower() == ITA2_SUFFIX) != raw_ita2:
+        raise ValueError("Use the .ita2 extension for binary ITA2 corpora only.")
     with closing(_FileCorpus(paths, cancel, pdf_cache=pdf_cache, progress=progress)) as corpus:
         if cancel.is_set():
             raise CancelledError
         if destination.resolve() in {path.resolve() for path, _ in corpus.sources}:
             raise ValueError("Choose a corpus destination outside the input files.")
-        decoder = codecs.getincrementaldecoder("utf-8")()
-        has_text = False
+        if not raw_ita2:
+            _require_text_corpus(corpus)
+
+        def report(processed: int) -> None:
+            progress(InputProgress("writing", len(corpus.files),
+                                   processed_bytes=processed, total_bytes=corpus.size))
+
         # Stage beside the destination so cancellation and validation errors preserve existing files.
         with tempfile.TemporaryDirectory(prefix=".fp64-corpus-", dir=destination.parent) as scratch:
             staged = Path(scratch) / "corpus.tmp"
             with staged.open("wb") as output:
-                progress(InputProgress("writing", len(corpus.files), total_bytes=corpus.size))
-                while corpus.position < corpus.size:
-                    if cancel.is_set():
-                        raise CancelledError
-                    offset = corpus.position - len(decoder.getstate()[0])
-                    chunk = corpus.read(DATA_CHUNK_BYTES)
-                    try:
-                        decoded = decoder.decode(chunk, final=corpus.position == corpus.size)
-                    except UnicodeDecodeError as exc:
-                        path = corpus.file_at(offset + exc.start)
-                        raise ValueError(f"Save this input as UTF-8 plain text and try again: {path}") from exc
-                    has_text = has_text or bool(decoded.strip())
-                    output.write(chunk)
-                    progress(InputProgress("writing", len(corpus.files),
-                                           processed_bytes=corpus.position, total_bytes=corpus.size))
+                report(0)
+                if raw_ita2:
+                    written = _write_ita2_stream(corpus, corpus.size, output, cancel, report, raw=True)
+                else:
+                    decoder = codecs.getincrementaldecoder("utf-8")()
+                    has_text = False
+                    while corpus.position < corpus.size:
+                        if cancel.is_set():
+                            raise CancelledError
+                        offset = corpus.position - len(decoder.getstate()[0])
+                        chunk = corpus.read(DATA_CHUNK_BYTES)
+                        try:
+                            decoded = decoder.decode(chunk, final=corpus.position == corpus.size)
+                        except UnicodeDecodeError as exc:
+                            path = corpus.file_at(offset + exc.start)
+                            raise ValueError(f"Save this input as UTF-8 plain text and try again: {path}") from exc
+                        has_text = has_text or bool(decoded.strip())
+                        output.write(chunk)
+                        report(corpus.position)
+                    if not has_text:
+                        raise ValueError("Choose inputs that contain some text.")
+                    written = output.tell()
             corpus.validate(cancel)
             if cancel.is_set():
                 raise CancelledError
-            if not has_text:
-                raise ValueError("Choose inputs that contain some text.")
             staged.replace(destination)
-        return InputProgress("complete", len(corpus.files), destination, corpus.size, corpus.size)
+        return InputProgress("complete", len(corpus.files), destination, written, written)
 
 
 def _read_windows(data: BinaryIO | _FileCorpus, token_offset: int,
@@ -710,6 +813,8 @@ class TrainingStudio:
                 split = min(token_count * 9 // 10, token_count - window)
                 return self._fit_windows(run, settings, tokens, token_count, split, token_offset=0)
 
+        if isinstance(data, _FileCorpus):
+            _require_text_corpus(data)
         _check_dataset_size(size, window)
         with self._time_stage(run, "scan"):
             if cached_split is None:
@@ -728,32 +833,14 @@ class TrainingStudio:
 
     def _encode_ita2_corpus(self, data: BinaryIO | _FileCorpus, size: int,
                            tokens: BinaryIO, run: Run) -> int | None:
-        tokenizer = ITA2Tokenizer()
-        decoder = codecs.getincrementaldecoder("utf-8")()
-        figures = False
-        scanned = 0
-        has_text = False
-        while scanned < size:
-            if run.cancel.is_set():
-                return None
-            chunk = data.read(min(DATA_CHUNK_BYTES, size - scanned))
-            if not chunk:
-                raise ValueError("The training file changed during the run. Choose a stable file and try again.")
-            offset = scanned - len(decoder.getstate()[0])
-            scanned += len(chunk)
-            try:
-                text = decoder.decode(chunk, final=scanned == size)
-            except UnicodeDecodeError as exc:
-                path = f" Affected file: {data.file_at(offset + exc.start)}" if isinstance(data, _FileCorpus) else ""
-                raise ValueError(f"Save the training file as UTF-8 plain text and try again.{path}") from exc
-            has_text = has_text or bool(text.strip())
-            ids, figures = tokenizer.encode_chunk(text, figures)
-            tokens.write(bytes(ids))
+        def report(scanned: int) -> None:
             with self.lock:
                 run.scanned_bytes = scanned
-        if not has_text:
-            raise ValueError("Choose a training file that contains some text.")
-        return tokens.tell()
+
+        try:
+            return _write_ita2_stream(data, size, tokens, run.cancel, report)
+        except CancelledError:
+            return None
 
     def _fit_windows(self, run: Run, settings: TrainingSettings, data: BinaryIO | _FileCorpus,
                      size: int, split: int, *, token_offset: int) -> FP64MoETransformer | None:

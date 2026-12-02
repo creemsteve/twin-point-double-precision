@@ -404,7 +404,8 @@ _COMPRESSION = {".gz": lambda source: gzip.GzipFile(fileobj=source), ".bz2": bz2
 COMPRESSED_SUFFIXES = frozenset(_COMPRESSION)
 _COLUMNAR_SUFFIXES = frozenset({".parquet", ".arrow", ".feather", ".ipc"})
 DOCUMENT_SUFFIXES = frozenset(_EXTRACTORS) | CONVERTER_SUFFIXES | _COLUMNAR_SUFFIXES | {".pdf", ".zim"}
-INPUT_SUFFIXES = TEXT_SUFFIXES | DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES
+ITA2_SUFFIX = ".ita2"
+INPUT_SUFFIXES = TEXT_SUFFIXES | DOCUMENT_SUFFIXES | COMPRESSED_SUFFIXES | {ITA2_SUFFIX}
 
 
 def is_compressed_text(path: Path) -> bool:
@@ -412,7 +413,7 @@ def is_compressed_text(path: Path) -> bool:
 
 
 def is_supported_input(path: Path) -> bool:
-    return path.suffix.lower() in DOCUMENT_SUFFIXES | TEXT_SUFFIXES or is_compressed_text(path)
+    return path.suffix.lower() in DOCUMENT_SUFFIXES | TEXT_SUFFIXES | {ITA2_SUFFIX} or is_compressed_text(path)
 
 
 def _parts(path: Path, source: BinaryIO, suffix: str, cancel: Event) -> Iterator[str]:

@@ -29,11 +29,8 @@ def _compute_dtype(*arrays: FloatArray) -> np.dtype:
 
 
 def matmul(a: FloatArray, b: FloatArray) -> FloatArray:
-    """Dispatch FP64 to its existing backend and lower precisions to NumPy FP32."""
-    dtype = _compute_dtype(a, b)
-    if dtype == np.float64:
-        return BACKEND.matmul(a, b)
-    return np.matmul(a, b, dtype=dtype)
+    """Dispatch model matrix products in FP64 or FP32 compute precision."""
+    return BACKEND.matmul(a, b, dtype=_compute_dtype(a, b))
 
 
 def linear_forward(
@@ -50,10 +47,7 @@ def linear_forward(
         raise ValueError(f"Linear weight shape {weight.shape} incompatible with input {orig_shape}")
     rows = x.size // in_dim
     x2d = np.ascontiguousarray(x.reshape(rows, in_dim), dtype=dtype)
-    if dtype == np.float64:
-        out = BACKEND.gemm_nt(x2d, weight)
-    else:
-        out = np.matmul(x2d, weight.T, dtype=dtype)
+    out = BACKEND.gemm_nt(x2d, weight, dtype=dtype)
     if bias is not None:
         out += bias[None, :]
     return out.reshape(*orig_shape[:-1], out_dim)

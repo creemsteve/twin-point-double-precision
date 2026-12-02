@@ -11,8 +11,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .cuda_backend import CudaGemm
+from .tpu_backend import TpuGemm
 
 Float64Array = NDArray[np.float64]
+MatrixArray = NDArray[np.float32 | np.float64]
 
 _LIB_PATH = Path(__file__).resolve().parent / "_libfp64_kernels.so"
 
@@ -28,10 +30,12 @@ class BackendStatus:
     dtype: str = "float64"
     cuda_device: int | None = None
     cuda_error: str | None = None
+    tpu_device: int | None = None
+    tpu_error: str | None = None
 
 
 class _FP64NativeBackend:
-    """Native CPU and optional CUDA FP64 kernels with NumPy fallback."""
+    """Native CPU kernels and optional CUDA/TPU matrix products with NumPy fallback."""
 
     def __init__(self) -> None:
         self._lib: ctypes.CDLL | None = None
@@ -41,9 +45,12 @@ class _FP64NativeBackend:
         self._simd_backend: str = "scalar"
         self._cuda: CudaGemm | None = None
         self._cuda_error: str | None = None
+        self._tpu: TpuGemm | None = None
+        self._tpu_error: str | None = None
         self._force_fallback: bool = os.environ.get("FP64_MOE_DISABLE_NATIVE", "0") == "1"
         self._load()
         self._load_cuda()
+        self._load_tpu()
 
     def _load_cuda(self) -> None:
         # CUDA is opt-in so existing runs retain their CPU dispatch and numerical behavior.
@@ -58,6 +65,20 @@ class _FP64NativeBackend:
         except (RuntimeError, ValueError) as exc:
             self._cuda_error = f"FP64_MOE_CUDA_DEVICE={device!r}: {exc}"
             warnings.warn(f"{self._cuda_error}. Using CPU matrix products.", RuntimeWarning, stacklevel=2)
+
+    def _load_tpu(self) -> None:
+        # JAX and libtpu are optional, and only initialized when a device is requested.
+        device = os.environ.get("FP64_MOE_TPU_DEVICE")
+        if device is None or self._force_fallback or self._tpu is not None or self._tpu_error is not None:
+            return
+        try:
+            index = int(device)
+            if index < 0:
+                raise ValueError("TPU device index must be non-negative")
+            self._tpu = TpuGemm(index)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._tpu_error = f"FP64_MOE_TPU_DEVICE={device!r}: {exc}"
+            warnings.warn(f"{self._tpu_error}. Using non-TPU matrix products.", RuntimeWarning, stacklevel=2)
 
     def _load(self) -> None:
         if self._force_fallback or not _LIB_PATH.exists():
@@ -145,6 +166,7 @@ class _FP64NativeBackend:
         self._force_fallback = disabled
         self._load()
         self._load_cuda()
+        self._load_tpu()
 
     def status(self) -> BackendStatus:
         return BackendStatus(
@@ -156,11 +178,21 @@ class _FP64NativeBackend:
             library_path=str(_LIB_PATH) if self._lib is not None else None,
             cuda_device=self._cuda.device if self._cuda is not None and not self._force_fallback else None,
             cuda_error=self._cuda_error,
+            tpu_device=self._tpu.device if self._tpu is not None and not self._force_fallback else None,
+            tpu_error=self._tpu_error,
         )
 
     @property
     def has_native(self) -> bool:
         return self._lib is not None or (self._cuda is not None and not self._force_fallback)
+
+    def _matrix_accelerator(self, dtype: np.dtype) -> CudaGemm | TpuGemm | None:
+        if self._force_fallback:
+            return None
+        # The TPU supports FP32 products. FP64 always stays on CUDA or the CPU.
+        if dtype == np.float32:
+            return self._tpu if self._tpu is not None else self._cuda
+        return self._cuda if dtype == np.float64 else None
 
     @property
     def neon_enabled(self) -> bool:  # convenience
@@ -221,25 +253,28 @@ class _FP64NativeBackend:
 
     def gemm_nt(
         self,
-        a: Float64Array,
-        b: Float64Array,
-        out: Float64Array | None = None,
+        a: np.ndarray,
+        b: np.ndarray,
+        out: MatrixArray | None = None,
         accumulate: bool = False,
-    ) -> Float64Array:
+        *,
+        dtype: np.dtype = np.dtype(np.float64),
+    ) -> MatrixArray:
         """Compute A[M, K] @ B[N, K]^T -> C[M, N]."""
-        return self._gemm(a, b, out, accumulate, transpose_b=True)
+        return self._gemm(a, b, out, accumulate, transpose_b=True, dtype=np.dtype(dtype))
 
     def _gemm(
         self,
-        a: Float64Array,
-        b: Float64Array,
-        out: Float64Array | None,
+        a: np.ndarray,
+        b: np.ndarray,
+        out: MatrixArray | None,
         accumulate: bool,
         *,
         transpose_b: bool,
-    ) -> Float64Array:
-        aa = np.ascontiguousarray(a, dtype=np.float64)
-        bb = np.ascontiguousarray(b, dtype=np.float64)
+        dtype: np.dtype = np.dtype(np.float64),
+    ) -> MatrixArray:
+        aa = np.ascontiguousarray(a, dtype=dtype)
+        bb = np.ascontiguousarray(b, dtype=dtype)
         inner_axis = 1 if transpose_b else 0
         if aa.ndim != 2 or bb.ndim != 2 or aa.shape[1] != bb.shape[inner_axis]:
             operation = "gemm_nt" if transpose_b else "gemm"
@@ -247,16 +282,17 @@ class _FP64NativeBackend:
         m, k = aa.shape
         n = bb.shape[1 - inner_axis]
         if out is None:
-            out = np.empty((m, n), dtype=np.float64)
+            out = np.empty((m, n), dtype=dtype)
             accumulate = False
-        elif out.dtype != np.float64 or not out.flags.c_contiguous or not out.flags.writeable:
-            raise TypeError("out must be writable C-contiguous float64")
+        elif out.dtype != dtype or not out.flags.c_contiguous or not out.flags.writeable:
+            raise TypeError(f"out must be writable C-contiguous {dtype}")
         elif out.shape != (m, n):
             raise ValueError(f"out must have shape {(m, n)}, got {out.shape}")
 
-        if self._cuda is not None and not self._force_fallback:
-            self._cuda.multiply(aa, bb, out, transpose_b=transpose_b, accumulate=accumulate)
-        elif self._lib is not None:
+        accelerator = self._matrix_accelerator(dtype)
+        if accelerator is not None:
+            accelerator.multiply(aa, bb, out, transpose_b=transpose_b, accumulate=accumulate)
+        elif self._lib is not None and dtype == np.float64:
             kernel = self._lib.fp64_gemm_nt if transpose_b else self._lib.fp64_gemm
             kernel(
                 m,
@@ -275,18 +311,20 @@ class _FP64NativeBackend:
                 np.matmul(aa, rhs, out=out)
         return out
 
-    def matmul(self, a: Float64Array, b: Float64Array) -> Float64Array:
-        """Offload dense backward and batched attention products when CUDA is active."""
+    def matmul(self, a: np.ndarray, b: np.ndarray, *, dtype: np.dtype | None = None) -> np.ndarray:
+        """Offload dense backward and batched attention products in the selected dtype."""
+        compute_dtype = np.result_type(a, b) if dtype is None else np.dtype(dtype)
+        accelerator = self._matrix_accelerator(compute_dtype)
         # All model batch dimensions match. Let NumPy handle vector and broadcast semantics.
         if (
-            self._cuda is None or self._force_fallback or a.ndim < 2 or b.ndim < 2
+            accelerator is None or a.ndim < 2 or b.ndim < 2
             or a.shape[:-2] != b.shape[:-2] or a.shape[-1] != b.shape[-2]
         ):
-            return np.matmul(a, b)
-        aa = np.ascontiguousarray(a, dtype=np.float64)
-        bb = np.ascontiguousarray(b, dtype=np.float64)
-        out = np.empty((*aa.shape[:-1], bb.shape[-1]), dtype=np.float64)
-        self._cuda.multiply(aa, bb, out)
+            return np.matmul(a, b, dtype=dtype)
+        aa = np.ascontiguousarray(a, dtype=compute_dtype)
+        bb = np.ascontiguousarray(b, dtype=compute_dtype)
+        out = np.empty((*aa.shape[:-1], bb.shape[-1]), dtype=compute_dtype)
+        accelerator.multiply(aa, bb, out)
         return out
 
     def rmsnorm_forward(
@@ -413,4 +451,6 @@ def backend_info() -> dict[str, Any]:
         "dtype": st.dtype,
         "cuda_device": st.cuda_device,
         "cuda_error": st.cuda_error,
+        "tpu_device": st.tpu_device,
+        "tpu_error": st.tpu_error,
     }

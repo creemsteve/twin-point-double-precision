@@ -18,7 +18,7 @@ from tkinter import filedialog, font, messagebox, ttk
 
 from .config import PRECISIONS
 from .tokenizer import TOKENIZERS, create_tokenizer
-from .input_formats import INPUT_SUFFIXES
+from .input_formats import INPUT_SUFFIXES, ITA2_SUFFIX
 from .qa_benchmark import evaluate_benchmark
 from .benchmark_results import save_benchmark_result
 from .studio import (
@@ -660,9 +660,12 @@ class TrainingWindow:
         self.corpus_button.configure(state="disabled" if self.corpus_cancel is not None else state)
 
     def _start_corpus(self) -> None:
+        tokenizer_name = self.tokenizer.get()
+        suffix = ITA2_SUFFIX if tokenizer_name == "ita2" else ".txt"
+        label = "Binary ITA2" if tokenizer_name == "ita2" else "UTF-8 text"
         destination = filedialog.asksaveasfilename(
-            parent=self.root, title="Save training corpus", initialfile="corpus.txt",
-            defaultextension=".txt", filetypes=(("UTF-8 text", "*.txt"),),
+            parent=self.root, title="Save training corpus", initialfile=f"corpus{suffix}",
+            defaultextension=suffix, filetypes=((label, f"*{suffix}"),),
         )
         if not destination:
             return
@@ -676,7 +679,8 @@ class TrainingWindow:
         def work() -> None:
             try:
                 updates.append(export_corpus(paths, Path(destination), cancel,
-                                             pdf_cache=pdf_cache, progress=updates.append))
+                                             pdf_cache=pdf_cache, progress=updates.append,
+                                             tokenizer_name=tokenizer_name))
             except CancelledError:
                 updates.append("Corpus generation cancelled.")
             except Exception as exc:
@@ -1210,7 +1214,7 @@ class TrainingWindow:
                     detail += f" + {config.moe.num_shared_experts} shared"
             detail += f"\n{hardware_guidance(total, self.precision.get())}"
         if self.tokenizer.get() == "ita2":
-            detail += "\nITA2 uses uppercase and replaces unsupported characters with �."
+            detail += "\nITA2 uses uppercase and approximates accents and punctuation. Unmapped characters appear as � in model text or ? in binary exports."
         self.model_detail.set(detail)
 
     def _source_changed(self) -> None:
