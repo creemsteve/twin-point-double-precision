@@ -162,6 +162,8 @@ Open the **Benchmarks** tab to evaluate QuAC or TriviaQA. Choose a labeled datas
 3. **Train.** Watch loss, throughput, and time spent importing, scanning, setting up the model, training, and validating. Leave **Validate every N steps** blank for automatic validation, or set a step interval. Studio always validates on the first and final steps of a completed run. For longer runs, try increasing **Excerpts per step** and compare training throughput and memory use.
 4. **Results.** Completed checkpoints are saved locally, and the studio can generate a continuation from a prompt.
 
+To extend an existing corpus, select the new files or folders in **Input Data**, then choose **Append to corpus…**. Pick an existing UTF-8 `.txt` file in byte mode or a binary `.ita2` file in ITA2 mode. Studio writes the selected sources to the end of that file in place.
+
 Studio imports these training sources locally.
 
 Studio keeps extracted PDF text in a hidden `.pdf-text-cache` folder inside the selected checkpoint folder. This saves extraction time on later runs with the same source. You can delete that folder between runs to reclaim space. For image-only PDFs, Studio processes up to four OCR pages at once and preserves page order.

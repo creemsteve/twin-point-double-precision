@@ -85,3 +85,19 @@ def test_invalid_binary_ita2_preserves_existing_export(tmp_path):
         studio.export_corpus((source,), destination, Event(), pdf_cache=tmp_path / "cache",
                              progress=lambda _: None, tokenizer_name="ita2")
     assert destination.read_bytes() == b"\x03"
+
+
+def test_append_binary_ita2_resets_figures_at_the_boundary(tmp_path):
+    destination = tmp_path / "corpus.ita2"
+    original = bytes([3, 27, 23])  # A, FIGS, 1
+    destination.write_bytes(original)
+    source = tmp_path / "more.ita2"
+    source.write_bytes(bytes([25, 27, 19]))  # B, FIGS, 2
+
+    result = studio.export_corpus((source,), destination, Event(), pdf_cache=tmp_path / "cache",
+                                  progress=lambda _: None, tokenizer_name="ita2", append=True)
+
+    added = bytes([2, 31, 25, 27, 19])  # LF, LTRS, B, FIGS, 2
+    assert result.total_bytes == len(added)
+    assert destination.read_bytes() == original + added
+    assert ITA2Tokenizer().decode([code + 4 for code in destination.read_bytes()]) == "A1\nB2"

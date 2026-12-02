@@ -585,14 +585,76 @@ def _write_ita2_stream(data: BinaryIO | _FileCorpus, size: int, output: BinaryIO
     return output.tell()
 
 
+def _append_corpus(staged: Path, destination: Path, corpus: _FileCorpus, written: int,
+                   cancel: Event, progress: Callable[[InputProgress], None], *, raw_ita2: bool) -> int:
+    if not destination.is_file():
+        raise ValueError("Choose an existing corpus file to append to.")
+
+    nonblocking = getattr(os, "O_NONBLOCK", 0)
+    with (
+        open(destination, "r+b", buffering=0, opener=lambda name, flags: os.open(name, flags | nonblocking)) as output,
+        staged.open("rb") as additions,
+    ):
+        original = os.fstat(output.fileno())
+        if not stat.S_ISREG(original.st_mode) or not os.path.samestat(original, destination.stat()):
+            raise ValueError(f"The corpus changed before the append: {destination}")
+        # Serialize Studio appends, including rollback. Closing the file releases the lock.
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(output.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(output.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        original = os.fstat(output.fileno())
+        if any(os.path.samestat(original, source) for _, source in corpus.sources):
+            raise ValueError("Choose a corpus destination outside the input files.")
+        if not raw_ita2 and unicode_bom(output.read(4)):
+            raise ValueError("Choose an existing UTF-8 corpus to append to.")
+        output.seek(0, os.SEEK_END)
+        # New exports start in Letters mode. LF is valid in either mode, so reset
+        # after the separator without scanning the existing binary corpus for shifts.
+        separator = b""
+        if original.st_size:
+            separator = bytes([2, ITA2_LETTERS_SHIFT]) if raw_ita2 else b"\n"
+        total = len(separator) + written
+        progress(InputProgress("appending", len(corpus.files), destination, 0, total))
+        if cancel.is_set():
+            raise CancelledError
+        appended = 0
+        try:
+            while appended < total:
+                chunk = separator if appended < len(separator) else additions.read(DATA_CHUNK_BYTES)
+                if not chunk or output.write(chunk) != len(chunk):
+                    raise OSError(f"Could not finish writing to {destination}.")
+                appended += len(chunk)
+                progress(InputProgress("appending", len(corpus.files), destination, appended, total))
+                if cancel.is_set():
+                    raise CancelledError
+            os.fsync(output.fileno())
+            if not os.path.samestat(original, destination.stat()):
+                raise ValueError(f"The corpus was replaced during the append: {destination}")
+            if cancel.is_set():
+                raise CancelledError
+        except BaseException:
+            # Discard only this append on cancellation or write errors, including partial writes.
+            output.truncate(original.st_size)
+            raise
+    return appended
+
+
 def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
                   pdf_cache: Path, progress: Callable[[InputProgress], None],
-                  tokenizer_name: str = "byte") -> InputProgress:
-    """Write an ordered UTF-8 or binary ITA2 corpus."""
+                  tokenizer_name: str = "byte", append: bool = False) -> InputProgress:
+    """Write an ordered UTF-8 or binary ITA2 corpus, optionally appending in place."""
     tokenizer = create_tokenizer(tokenizer_name)
     raw_ita2 = isinstance(tokenizer, ITA2Tokenizer)
     if (destination.suffix.lower() == ITA2_SUFFIX) != raw_ita2:
         raise ValueError("Use the .ita2 extension for binary ITA2 corpora only.")
+    if append and not raw_ita2 and destination.suffix.lower() != ".txt":
+        raise ValueError("Choose a UTF-8 .txt corpus to append to.")
     with closing(_FileCorpus(paths, cancel, pdf_cache=pdf_cache, progress=progress)) as corpus:
         if cancel.is_set():
             raise CancelledError
@@ -634,7 +696,10 @@ def export_corpus(paths: tuple[Path, ...], destination: Path, cancel: Event, *,
             corpus.validate(cancel)
             if cancel.is_set():
                 raise CancelledError
-            staged.replace(destination)
+            if append:
+                written = _append_corpus(staged, destination, corpus, written, cancel, progress, raw_ita2=raw_ita2)
+            else:
+                staged.replace(destination)
         return InputProgress("complete", len(corpus.files), destination, written, written)
 
 

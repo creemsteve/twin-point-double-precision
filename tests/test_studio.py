@@ -412,7 +412,8 @@ def test_export_corpus_reports_progress_and_matches_training_input(tmp_path):
     assert result == studio.InputProgress("complete", 2, destination, len(expected), len(expected))
 
 
-def test_export_corpus_preserves_existing_output_on_cancellation_and_invalid_text(tmp_path):
+@pytest.mark.parametrize("append", [False, True])
+def test_export_corpus_preserves_existing_output_on_cancellation_and_invalid_text(tmp_path, append):
     source = tmp_path / "input.txt"
     source.write_bytes(b"Valid input")
     destination = tmp_path / "corpus.txt"
@@ -425,12 +426,53 @@ def test_export_corpus_preserves_existing_output_on_cancellation_and_invalid_tex
 
     with pytest.raises(CancelledError):
         studio.export_corpus((source,), destination, cancel, pdf_cache=tmp_path / "cache",
-                             progress=stop_after_write)
+                             progress=stop_after_write, append=append)
 
     source.write_bytes(b"Invalid UTF-8: \xff")
     with pytest.raises(ValueError, match="input.txt"):
         studio.export_corpus((source,), destination, Event(), pdf_cache=tmp_path / "cache",
-                             progress=lambda _: None)
+                             progress=lambda _: None, append=append)
 
     assert destination.read_bytes() == b"Original corpus"
     assert not list(tmp_path.glob(".fp64-corpus-*"))
+
+
+@pytest.mark.parametrize("initial", [b"", b"Original corpus"])
+def test_append_corpus_updates_existing_file_in_place(tmp_path, initial):
+    destination = tmp_path / "corpus.txt"
+    destination.write_bytes(initial)
+    inode = destination.stat().st_ino
+    first = tmp_path / "first.txt"
+    first.write_text("Café", encoding="utf-8")
+    second = tmp_path / "second.txt"
+    second.write_text("Second source", encoding="utf-8")
+    additions = (b"\n" if initial else b"") + "Café\nSecond source".encode()
+
+    result = studio.export_corpus((first, second), destination, Event(),
+                                  pdf_cache=tmp_path / "cache", progress=lambda _: None, append=True)
+    assert result.total_bytes == len(additions)
+    assert destination.read_bytes() == initial + additions
+    assert destination.stat().st_ino == inode
+
+
+def test_append_corpus_rolls_back_after_writing_to_destination(tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "DATA_CHUNK_BYTES", 5)
+    destination = tmp_path / "corpus.txt"
+    destination.write_bytes(b"Original corpus")
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"Appended content")
+    cancel = Event()
+
+    def stop_after_content(update):
+        if update.stage == "appending" and update.processed_bytes > 1:
+            cancel.set()
+
+    with pytest.raises(CancelledError):
+        studio.export_corpus((source,), destination, cancel, pdf_cache=tmp_path / "cache",
+                             progress=stop_after_content, append=True)
+
+    # Retrying the append after cancellation adds each byte exactly once.
+    assert destination.read_bytes() == b"Original corpus"
+    studio.export_corpus((source,), destination, Event(), pdf_cache=tmp_path / "cache",
+                         progress=lambda _: None, append=True)
+    assert destination.read_bytes() == b"Original corpus\nAppended content"

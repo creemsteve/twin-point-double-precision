@@ -598,6 +598,9 @@ class TrainingWindow:
         self.corpus_button = ttk.Button(footer, text="Pre-generate corpus…", style="Accent.TButton",
                                         command=self._start_corpus)
         self.corpus_button.pack(side="right", padx=8)
+        self.append_corpus_button = ttk.Button(footer, text="Append to corpus…",
+                                               command=lambda: self._start_corpus(append=True))
+        self.append_corpus_button.pack(side="right", padx=(0, 8))
         self.corpus_stop_button = ttk.Button(footer, text="Cancel", state="disabled", command=self._stop_corpus)
         self.corpus_stop_button.pack(side="right")
         self.corpus_progress = ttk.Progressbar(panel, length=1, maximum=100)
@@ -653,23 +656,34 @@ class TrainingWindow:
         self._update_input_actions()
 
     def _update_input_actions(self, _event: tk.Event | None = None) -> None:
-        self.remove_input_button.configure(state="normal" if self.input_tree.selection() else "disabled")
+        selected = self.input_tree.selection()
+        self.remove_input_button.configure(state="normal" if selected else "disabled")
         state = "normal" if self.input_sources else "disabled"
         self.clear_input_button.configure(state=state)
         self.use_input_button.configure(state=state)
         self.corpus_button.configure(state="disabled" if self.corpus_cancel is not None else state)
+        self.append_corpus_button.configure(state="normal" if selected and self.corpus_cancel is None else "disabled")
 
-    def _start_corpus(self) -> None:
+    def _start_corpus(self, *, append: bool = False) -> None:
+        # Use only the selected entries for appends, in the same order as full exports.
+        selected = set(self.input_tree.selection()) if append else set()
+        paths = tuple(path for path in self.input_sources if not append or str(path) in selected)
+        if not paths or self.corpus_cancel is not None:
+            return
         tokenizer_name = self.tokenizer.get()
         suffix = ITA2_SUFFIX if tokenizer_name == "ita2" else ".txt"
         label = "Binary ITA2" if tokenizer_name == "ita2" else "UTF-8 text"
-        destination = filedialog.asksaveasfilename(
-            parent=self.root, title="Save training corpus", initialfile=f"corpus{suffix}",
-            defaultextension=suffix, filetypes=((label, f"*{suffix}"),),
-        )
+        filetypes = ((label, f"*{suffix}"),)
+        if append:
+            destination = filedialog.askopenfilename(parent=self.root, title="Choose a training corpus to append to",
+                                                     filetypes=filetypes)
+        else:
+            destination = filedialog.asksaveasfilename(
+                parent=self.root, title="Save training corpus", initialfile=f"corpus{suffix}",
+                defaultextension=suffix, filetypes=filetypes,
+            )
         if not destination:
             return
-        paths = tuple(self.input_sources)
         pdf_cache = self.trainer.output_dir / ".pdf-text-cache"
         cancel = Event()
         self.corpus_cancel = cancel
@@ -680,11 +694,12 @@ class TrainingWindow:
             try:
                 updates.append(export_corpus(paths, Path(destination), cancel,
                                              pdf_cache=pdf_cache, progress=updates.append,
-                                             tokenizer_name=tokenizer_name))
+                                             tokenizer_name=tokenizer_name, append=append))
             except CancelledError:
-                updates.append("Corpus generation cancelled.")
+                updates.append("Corpus append cancelled." if append else "Corpus generation cancelled.")
             except Exception as exc:
-                updates.append(f"Could not generate the corpus. {exc}")
+                action = "append to" if append else "generate"
+                updates.append(f"Could not {action} the corpus. {exc}")
 
         self._update_input_actions()
         self.corpus_stop_button.configure(state="normal")
@@ -693,13 +708,13 @@ class TrainingWindow:
         self.corpus_progress.start()
         self.corpus_worker = Thread(target=work, name="fp64-corpus")
         self.corpus_worker.start()
-        self.root.after(100, self._poll_corpus, updates)
+        self.root.after(100, self._poll_corpus, updates, append)
 
     def _stop_corpus(self) -> None:
         if self.corpus_cancel is not None:
             self.corpus_cancel.set()
             self.corpus_stop_button.configure(state="disabled")
-            self.corpus_status.set("Cancelling corpus generation…")
+            self.corpus_status.set("Cancelling…")
 
     @staticmethod
     def _import_status(stage: str, files: int, path: Path | None, processed_bytes: int) -> str:
@@ -708,7 +723,7 @@ class TrainingWindow:
             return f"Processing {path.name} · {summary}"
         return f"Finding supported files… · {summary}"
 
-    def _poll_corpus(self, updates: deque[InputProgress | str]) -> None:
+    def _poll_corpus(self, updates: deque[InputProgress | str], append: bool) -> None:
         if self._closed:
             return
         if updates:
@@ -716,27 +731,31 @@ class TrainingWindow:
             if isinstance(update, str) or update.stage == "complete":
                 self.corpus_progress.stop()
                 self.corpus_progress.configure(mode="determinate", value=0 if isinstance(update, str) else 100)
-                self.corpus_status.set(update if isinstance(update, str) else
-                                       f"Corpus saved to {update.path} · {update.files:,} source files · {update.total_bytes:,} bytes")
+                if isinstance(update, str):
+                    self.corpus_status.set(update)
+                else:
+                    action = "Appended to" if append else "Corpus saved to"
+                    self.corpus_status.set(
+                        f"{action} {update.path} · {update.files:,} source files · {update.total_bytes:,} bytes"
+                    )
                 self.corpus_cancel = None
                 self.corpus_worker = None
                 self.corpus_stop_button.configure(state="disabled")
                 self._update_input_actions()
                 return
             if self.corpus_cancel is not None and not self.corpus_cancel.is_set():
-                if update.stage == "writing":
+                if update.stage in ("writing", "appending"):
                     percent = 100 * update.processed_bytes / max(1, update.total_bytes)
                     if self.corpus_progress.cget("mode") == "indeterminate":
                         self.corpus_progress.stop()
                     self.corpus_progress.configure(mode="determinate", value=percent)
-                    self.corpus_status.set(
-                        f"Writing corpus from {update.files:,} files · {update.processed_bytes:,} / "
-                        f"{update.total_bytes:,} bytes ({percent:.0f}%)"
-                    )
+                    action = "Appending to corpus" if update.stage == "appending" else "Writing corpus"
+                    self.corpus_status.set(f"{action} from {update.files:,} files · {update.processed_bytes:,} / "
+                                           f"{update.total_bytes:,} bytes ({percent:.0f}%)")
                 else:
                     self.corpus_status.set(self._import_status(
                         update.stage, update.files, update.path, update.processed_bytes))
-        self.root.after(100, self._poll_corpus, updates)
+        self.root.after(100, self._poll_corpus, updates, append)
 
     def _use_input_sources(self) -> None:
         self.source.set("file")
